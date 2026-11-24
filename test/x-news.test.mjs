@@ -71,7 +71,7 @@ test('24시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 
 });
 
 test('타인 글 ID·근거 없는 인용·제목에서 넓어진 주장 범위를 거부한다',async t=>{
-  const result={id:'123',title:'내가 아는 사람들의 도구 복귀 요청',summary:'내가 아는 사람들이 도구의 복귀를 원한다고 했다.',evidence:source.text};
+  const result={id:'1',title:'내가 아는 사람들의 도구 복귀 요청',summary:'내가 아는 사람들이 도구의 복귀를 원한다고 했다.',evidence:source.text};
   t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]}));
   const env={GEMINI_API_KEY:'fixture'};
   assert.equal((await selectBrief(env,'author',[source])).id,'123');
