@@ -54,8 +54,13 @@ export async function handleDiscord(request, env) {
     if(legacy||(setup&&!channelId&&!disable)){
       try{
         await seedLegacyGuild(env);
-        const settings=await env.DB.prepare('SELECT channel_id,reset_channel_id FROM guild_settings WHERE guild_id=? AND active=1').bind(interaction.guild_id).first();
-        return Response.json({type:4,data:{content:channelSettingsContent(settings),components:channelMenu(),flags:64,allowed_mentions:{parse:[]}}});
+        const [settings,subscription]=await Promise.all([
+          env.DB.prepare('SELECT channel_id,reset_channel_id FROM guild_settings WHERE guild_id=? AND active=1').bind(interaction.guild_id).first(),
+          env.X_NEWS_ENABLED==='true'?env.DB.prepare('SELECT channel_id FROM news_subscriptions WHERE guild_id=?').bind(interaction.guild_id).first():null,
+        ]);
+        let content=channelSettingsContent(settings);
+        if(env.X_NEWS_ENABLED==='true')content+='\nX 브리핑: '+(subscription?.channel_id?'<#'+subscription.channel_id+'>':'꺼짐')+'\n브리핑 계정과 채널은 `/채널`의 종류에서 `X 브리핑`을 선택해 설정해요.';
+        return Response.json({type:4,data:{content,components:channelMenu(),flags:64,allowed_mentions:{parse:[]}}});
       }catch{return privateReply('설정을 읽지 못했습니다. 잠시 후 다시 시도해 주세요.');}
     }
     if((!disable&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
