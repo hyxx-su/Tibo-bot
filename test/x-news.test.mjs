@@ -59,7 +59,7 @@ function discordFixture(t){
 const delivery={guild:'2',channel:'3',key:'qa:123',name:'Tibo',marker:'https://x.com/thsottiaux/status/123',payload:{content:'https://x.com/thsottiaux/status/123'}};
 
 test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초과를 거절한다',()=>{
-  assert.deepEqual(briefingAccounts(),['poteto','elonmusk','theo']);
+  assert.deepEqual(briefingAccounts(),['poteto','elonmusk','theo','bcherny','officiallogank']);
   assert.deepEqual(briefingAccounts('@ONE, one @two'),['one','two']);
   for(const bad of ['','x.com/path','thsottiaux',Array.from({length:9},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
 });
