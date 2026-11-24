@@ -117,7 +117,7 @@ test('429의 대기 시간 이후 재발송하고 권한 부족 시 구독을 �
 test('관리자 설정 순서와 권한을 검증하고 중지한 구독을 옛 요청으로 되살리지 않는다',async t=>{
   const env=await staging(t),{state}=discordFixture(t);
   const job={guildId:'2',channelId:'3',userId:'9',interactionId:'101',notificationType:'briefing',accounts:'@author'};
-  assert.match(await configureGuild(env,job),/@author/);
+  assert.equal(await configureGuild(env,job),'Daily News: 켜짐 · <#3>');
   assert.match(await configureGuild(env,{...job,disable:true,interactionId:'103'}),/껐어요/);
   await configureGuild(env,{...job,interactionId:'102'});
   assert.deepEqual(await env.DB.prepare('SELECT channel_id,enabled FROM news_subscriptions').first(),{channel_id:'3',enabled:0});
@@ -228,10 +228,10 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   assert.equal(jobs.length,0);
   const choose=[{...subcommand,options:[{type:7,name:'채널',value:'3'}]}];
   assert.equal((await invoke(choose,'브리핑')).type,5);
-  assert.match(await configureGuild(env,jobs.shift()),/<#3>/);
+  assert.equal(await configureGuild(env,jobs.shift()),'Daily News: 켜짐 · <#3>');
   assert.equal((await env.DB.prepare('SELECT channel_id FROM guild_settings').first()).channel_id,'4');
   assert.equal((await invoke([],'채널',{type:3,data:{custom_id:picker.custom_id,values:['3']}})).type,5);
-  assert.match(await configureGuild(env,jobs.shift()),/<#3>/);
+  assert.equal(await configureGuild(env,jobs.shift()),'Daily News: 켜짐 · <#3>');
   assert.equal((await invoke([{name:'채널',value:'3'}])).type,5);
   await configureGuild(env,jobs.shift());
   assert.equal((await invoke([{name:'계정',value:'@author'}])).type,5);
