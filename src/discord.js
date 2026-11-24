@@ -1,5 +1,6 @@
 import {validId,canManage,channelMenu,channelSettingsContent,notificationTypes,configureGuild,seedLegacyGuild} from './guild-settings.js';
 import {readLimitedText,discordPlainText} from './input.js';
+import {briefingRoute,briefingStatus,briefingAccounts} from './briefing.js';
 import {gatewayStatus} from './gateway.js';
 import {collectLatestPost} from './collector.js';
 import {analyzePost} from './gemini.js';
@@ -46,36 +47,39 @@ export async function handleDiscord(request, env) {
     }
     const notificationType=briefingCommand?'briefing':selection?customId.split(':')[2]:options.find(option=>option.name==='종류')?.value??'both';
     const disable=briefingCommand?action==='끄기':selection?customId.startsWith('tibo:off:'):options.find(option=>option.name==='끄기')?.value===true;
-    let channelId=selection?interaction.data.values?.[0]:options.find(option=>option.name==='채널')?.value;
+    const channelId=selection?interaction.data.values?.[0]:options.find(option=>option.name==='채널')?.value;
     const accounts=options.find(option=>option.name==='계정')?.value;
     if(accounts!==undefined && notificationType!=='briefing')return privateReply('계정 목록은 X 브리핑에서 설정해 주세요.');
     const briefing=notificationType==='briefing' && env.X_NEWS_ENABLED==='true';
     if(briefing && disable && accounts!==undefined)return privateReply('끄기와 계정 변경을 한 번에 지정할 수 없어요.');
-    if(briefing && !briefingCommand && !channelId && !disable){
-      const row=await env.DB.prepare('SELECT channel_id,accounts FROM news_subscriptions WHERE guild_id=?').bind(interaction.guild_id).first();
-      if(accounts!==undefined && row?.channel_id)channelId=row.channel_id;
-      else return privateReply(row?.channel_id?'브리핑 채널 <#'+row.channel_id+'> · '+row.accounts.split(',').map(a=>'@'+a).join(', '):'X 브리핑이 꺼져 있어요. /채널에서 종류를 X 브리핑으로 선택하고 받을 채널을 지정해 주세요.');
+    if(briefing && !briefingCommand && !channelId && !disable && accounts===undefined){
+      try{
+        await seedLegacyGuild(env);
+        const row=await briefingRoute(env.DB,interaction.guild_id);
+        return privateReply('X 브리핑: '+briefingStatus(row)+' · '+briefingAccounts(row?.accounts).map(a=>'@'+a).join(', '));
+      }catch{return privateReply('브리핑 설정을 읽지 못했습니다. 잠시 후 다시 시도해 주세요.');}
     }
     if(!briefing && !notificationTypes.includes(notificationType))return privateReply('올바른 알림 종류를 선택해 주세요.');
-    if(legacy||(setup&&!channelId&&!disable)){
+    if(legacy||(setup&&!channelId&&!disable&&accounts===undefined)){
       try{
         await seedLegacyGuild(env);
         const [settings,subscription]=await Promise.all([
           env.DB.prepare('SELECT channel_id,reset_channel_id FROM guild_settings WHERE guild_id=? AND active=1').bind(interaction.guild_id).first(),
-          env.X_NEWS_ENABLED==='true'?env.DB.prepare('SELECT channel_id FROM news_subscriptions WHERE guild_id=?').bind(interaction.guild_id).first():null,
+          env.X_NEWS_ENABLED==='true'?briefingRoute(env.DB,interaction.guild_id):null,
         ]);
         let content=channelSettingsContent(settings);
-        if(env.X_NEWS_ENABLED==='true')content+='\nX 브리핑: '+(subscription?.channel_id?'<#'+subscription.channel_id+'>':'꺼짐')+'\n브리핑 계정과 채널은 `/채널`의 종류에서 `X 브리핑`을 선택해 설정해요.';
+        if(env.X_NEWS_ENABLED==='true')content+='\nX 브리핑: '+briefingStatus(subscription)+'\n브리핑 계정과 채널은 `/채널`의 종류에서 `X 브리핑`을 선택해 설정해요.';
         return Response.json({type:4,data:{content,components:channelMenu(),flags:64,allowed_mentions:{parse:[]}}});
       }catch{return privateReply('설정을 읽지 못했습니다. 잠시 후 다시 시도해 주세요.');}
     }
-    if((!disable&&!briefingCommand&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
+    const useSavedChannel=briefing && channelId===undefined && (briefingCommand||accounts!==undefined);
+    if((!disable&&!useSavedChannel&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
     try{
       await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,...(briefingCommand?{briefingToggle:true}:{}),...(accounts!==undefined?{accounts}:{}),userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
       return Response.json({type:5,data:{flags:64}});
     }catch{return privateReply('설정을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');}
   }
-  if(interaction.type!==2||interaction.data?.name!=='상태')return privateReply('이 앱은 /채널, /상태 명령을 지원합니다.');
+  if(interaction.type!==2||interaction.data?.name!=='상태')return privateReply(env.X_NEWS_ENABLED==='true'?'이 앱은 /채널, /상태, /브리핑 명령을 지원합니다.':'이 앱은 /채널, /상태 명령을 지원합니다.');
   if(!validId(interaction.guild_id)||!interaction.member)return privateReply('서버에서 실행해 주세요.');
   if(interaction.data.name==='상태'){
     if(env.WATCH_ENABLED!=='true')return privateReply('자동 알림이 꺼져 있습니다.');

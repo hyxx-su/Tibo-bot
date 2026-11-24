@@ -85,15 +85,35 @@ export function briefingPayload(day,items) {
   return {flags:32768,components:[{type:17,components:sections}]};
 }
 
+// 전용 채널이 없는 구독은 발송 시점의 Tibo 게시글 채널을 따른다.
+const briefingRoutes=`SELECT s.guild_id,COALESCE(s.channel_id,g.channel_id) AS channel_id,
+  s.accounts,s.enabled,s.event_id,
+  MAX(s.configured_at,CASE WHEN s.channel_id IS NULL THEN COALESCE(g.activated_at,0) ELSE 0 END) AS configured_at
+  FROM news_subscriptions s LEFT JOIN guild_settings g ON g.guild_id=s.guild_id
+  WHERE g.active=1 OR g.guild_id IS NULL
+  UNION ALL
+  SELECT g.guild_id,g.channel_id,? AS accounts,1 AS enabled,g.config_event AS event_id,g.activated_at AS configured_at
+  FROM guild_settings g WHERE g.active=1 AND NOT EXISTS(
+    SELECT 1 FROM news_subscriptions s WHERE s.guild_id=g.guild_id)`;
+
+export function briefingRoute(db,guild){
+  return db.prepare(`SELECT * FROM (${briefingRoutes}) WHERE guild_id=?`).bind(defaultAccounts,guild).first();
+}
+
+export function briefingStatus(row){
+  if(row?.enabled===0)return '꺼져 있어요.';
+  return row?.channel_id?'켜짐 · <#'+row.channel_id+'>':'켜짐 · Tibo 게시글 채널 설정 대기';
+}
+
 export async function scheduleBriefings(env,now) {
   if(env.X_NEWS_ENABLED!=='true')return;
   const date=new Date(now);
   if(date.getUTCHours()!==editionHour(env) || date.getUTCMinutes()%5!==0)return;
   const day=date.toISOString().slice(0,10);
-  const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM news_subscriptions s
-    WHERE channel_id IS NOT NULL AND configured_at<=? AND NOT EXISTS(
+  const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM (${briefingRoutes}) s
+    WHERE enabled=1 AND channel_id IS NOT NULL AND configured_at<=? AND NOT EXISTS(
       SELECT 1 FROM news_receipts r WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
-    .bind(editionEnd(day,env),'brief:'+day).all();
+    .bind(defaultAccounts,editionEnd(day,env),'brief:'+day).all();
   const accounts=new Set(results.flatMap(row=>row.accounts.split(',')));
   const ready=accounts.size?(await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all()).results:[];
   for(const edition of ready)accounts.delete(edition.author);
@@ -121,8 +141,8 @@ export async function processBriefJob(message,env) {
         await env.DB.prepare('INSERT OR IGNORE INTO news_editions VALUES(?,?,?)').bind(day,author,JSON.stringify(summary)).run();
       }
     }else{
-      const row=await env.DB.prepare('SELECT * FROM news_subscriptions WHERE guild_id=? AND channel_id IS NOT NULL').bind(guild).first();
-      if(row && row.configured_at<=end){
+      const row=await briefingRoute(env.DB,guild);
+      if(row?.enabled && row.channel_id && row.configured_at<=end){
         const accounts=row.accounts.split(',');
         const {results}=await env.DB.prepare('SELECT result FROM news_editions WHERE day=? AND author IN ('+accounts.map(()=>'?').join(',')+')').bind(day,...accounts).all();
         if(results.length<accounts.length && Date.now()-end<sourceGraceMs)throw new Error('Waiting for source');
@@ -131,7 +151,10 @@ export async function processBriefJob(message,env) {
         if(items.length){
           const payload=briefingPayload(day,items);
           await webhookDelivery(env,{guild,channel:row.channel_id,name:'X News',key:'brief:'+day,
-            payload,marker:dateFormat.format(new Date(day+'T00:00:00Z')),stillEnabled:()=>env.DB.prepare('SELECT 1 FROM news_subscriptions WHERE guild_id=? AND channel_id=? AND event_id=?').bind(guild,row.channel_id,row.event_id).first()});
+            payload,marker:dateFormat.format(new Date(day+'T00:00:00Z')),stillEnabled:async()=>{
+              const current=await briefingRoute(env.DB,guild);
+              return current?.enabled===1 && current.channel_id===row.channel_id && current.event_id===row.event_id && current.configured_at===row.configured_at;
+            }});
         }
       }
     }
