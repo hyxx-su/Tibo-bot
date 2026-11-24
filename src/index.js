@@ -1,3 +1,4 @@
+import {scheduleBriefings,processBriefJob} from './briefing.js';
 import {processSiteResetJob} from './site-reset-watch.js';
 import {processGuildJob} from './guild-settings.js';
 import {maintainGateway} from './gateway.js';
@@ -23,12 +24,12 @@ export default {
     await Promise.all([
       processWatchJob({body:{kind:'watch-poll'},attempts:1,ack(){}},env),
       processSiteResetJob({body:{kind:'site-reset-poll'},ack(){}},env),
-      maintainGateway(env),maintainBotProfile(env,controller.scheduledTime),
+      scheduleBriefings(env,controller.scheduledTime),maintainGateway(env),maintainBotProfile(env,controller.scheduledTime),
     ]);
   },
   async queue(batch,env) {
     for(const message of batch.messages){
-      if(!await processSiteResetJob(message,env)&&!await processGuildJob(message,env)&&!await processDiscordJob(message,env)&&!await processResetQuestionJob(message,env)&&!await processWatchJob(message,env)){
+      if(!await processBriefJob(message,env)&&!await processSiteResetJob(message,env)&&!await processGuildJob(message,env)&&!await processDiscordJob(message,env)&&!await processResetQuestionJob(message,env)&&!await processWatchJob(message,env)){
         console.log(JSON.stringify({service:'tibo-bot',event:'unsupported-job'}));
         message.ack();
       }

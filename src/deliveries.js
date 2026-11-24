@@ -1,3 +1,5 @@
+import {webhookDelivery} from './news-webhook.js';
+import {notificationPayload} from './notification-payload.js';
 import {sendNotification} from './notifications.js';
 import {seedLegacyGuild,recordChannelDeletion} from './guild-settings.js';
 
@@ -32,6 +34,25 @@ export async function pendingDeliveries(db,now,includeSiteResets=true) {
   return results.map(row=>({body:{kind:'watch-delivery',postId:row.post_id,guildId:row.guild_id,deliveryKind:row.kind}}));
 }
 
+async function sendDelivery(env,row) {
+  if(env.X_NEWS_ENABLED==='true' && ['link','reset'].includes(row.kind)){
+    const key='tibo:'+row.kind+':'+row.post_id;
+    const receipt=await env.DB.prepare('SELECT hook_id FROM news_receipts WHERE channel_id=? AND delivery_key=?').bind(row.channel_id,key).first();
+    if(receipt || !row.message_id){
+      const payload=notificationPayload(row.content);
+      if(row.message_id)payload.embeds??=[];
+      try{
+        return await webhookDelivery(env,{guild:row.guild_id,channel:row.channel_id,name:'Tibo',key,
+          editId:row.message_id,payload,marker:'https://x.com/thsottiaux/status/'+row.post_id});
+      }catch(error){
+        // 웹후크 관리 권한이 없던 기존 서버도 원래 게시글 경로를 계속 사용한다.
+        if(receipt || error.status!==403)throw error;
+      }
+    }
+  }
+  return sendNotification(env,row.post_id,row.content,row.kind,row.message_id,row.channel_id);
+}
+
 export async function processDeliveryJob(message,env) {
   if(env.WATCH_ENABLED!=='true'||(['site-reset','site-correction'].includes(message.body?.deliveryKind)&&env.SITE_RESETS_ENABLED!=='true')){message.ack();return true;}
   const job=message.body,token=crypto.randomUUID();let row;
@@ -54,7 +75,7 @@ export async function processDeliveryJob(message,env) {
       await env.DB.prepare("UPDATE post_deliveries SET phase='cancelled',lease_until=0,claim_token=NULL WHERE post_id=? AND guild_id=? AND kind=? AND claim_token=?").bind(row.post_id,row.guild_id,row.kind,token).run();
     }else{
       const started=Date.now();
-      const messageId=await sendNotification(env,row.post_id,row.content,row.kind,row.message_id,row.channel_id);
+      const messageId=await sendDelivery(env,row);
       const statements=[env.DB.prepare("UPDATE post_deliveries SET phase=CASE WHEN content=? THEN 'done' ELSE 'pending' END,message_id=?,lease_until=0,claim_token=NULL,last_error=NULL WHERE post_id=? AND guild_id=? AND kind=? AND claim_token=?").bind(row.content,messageId,row.post_id,row.guild_id,row.kind,token)];
       // 기존 단일 서버의 관리자 재분석과 발송 기록 호환성을 보존한다.
       if(!['site-reset','site-correction'].includes(row.kind)&&row.guild_id===env.DISCORD_TEST_GUILD_ID){

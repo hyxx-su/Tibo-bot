@@ -40,8 +40,17 @@ export async function handleDiscord(request, env) {
     const options=Array.isArray(interaction.data.options)?interaction.data.options:[];
     const notificationType=selection?customId.split(':')[2]:options.find(option=>option.name==='종류')?.value??'both';
     const disable=selection?customId.startsWith('tibo:off:'):options.find(option=>option.name==='끄기')?.value===true;
-    const channelId=selection?interaction.data.values?.[0]:options.find(option=>option.name==='채널')?.value;
-    if(!notificationTypes.includes(notificationType))return privateReply('올바른 알림 종류를 선택해 주세요.');
+    let channelId=selection?interaction.data.values?.[0]:options.find(option=>option.name==='채널')?.value;
+    const accounts=options.find(option=>option.name==='계정')?.value;
+    if(accounts!==undefined && notificationType!=='briefing')return privateReply('계정 목록은 X 브리핑에서 설정해 주세요.');
+    const briefing=notificationType==='briefing' && env.X_NEWS_ENABLED==='true';
+    if(briefing && disable && accounts!==undefined)return privateReply('끄기와 계정 변경을 한 번에 지정할 수 없어요.');
+    if(briefing && !channelId && !disable){
+      const row=await env.DB.prepare('SELECT channel_id,accounts FROM news_subscriptions WHERE guild_id=?').bind(interaction.guild_id).first();
+      if(accounts!==undefined && row?.channel_id)channelId=row.channel_id;
+      else return privateReply(row?.channel_id?'브리핑 채널 <#'+row.channel_id+'> · '+row.accounts.split(',').map(a=>'@'+a).join(', '):'X 브리핑이 꺼져 있어요. /채널에서 종류를 X 브리핑으로 선택하고 받을 채널을 지정해 주세요.');
+    }
+    if(!briefing && !notificationTypes.includes(notificationType))return privateReply('올바른 알림 종류를 선택해 주세요.');
     if(legacy||(setup&&!channelId&&!disable)){
       try{
         await seedLegacyGuild(env);
@@ -51,7 +60,7 @@ export async function handleDiscord(request, env) {
     }
     if((!disable&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
     try{
-      await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
+      await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,...(accounts!==undefined?{accounts}:{}),userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
       return Response.json({type:5,data:{flags:64}});
     }catch{return privateReply('설정을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');}
   }

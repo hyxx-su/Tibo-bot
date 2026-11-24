@@ -1,6 +1,9 @@
-import {readLimitedText} from './input.js';
+import {briefingAccounts} from './briefing.js';
+import {findNewsHook} from './news-webhook.js';
+import {discordApi,validId} from './discord-api.js';
+export {discordApi,validId};
 
-export const validId=value=>typeof value==='string'&&/^\d{1,20}$/.test(value);
+
 export const canManage=permissions=>typeof permissions==='string'&&/^\d{1,30}$/.test(permissions)&&(BigInt(permissions)&40n)!==0n;
 export const notificationTypes=['posts','resets','both'];
 export const notificationLabel=type=>type==='posts'?'Tibo 게시글':type==='resets'?'리셋 확인':'게시글·리셋 확인';
@@ -11,24 +14,6 @@ export const channelMenu=()=>['posts','resets'].flatMap(type=>[
 export const channelSettingsContent=row=>`알림 종류별로 채널을 선택하거나 끌 수 있어요.\n게시글에는 초기화 예정·진행 안내도 포함됩니다.\n\nTibo 게시글: ${row?.channel_id?`<#${row.channel_id}>`:'꺼짐'}\n리셋 확인: ${row?.reset_channel_id?`<#${row.reset_channel_id}>`:'꺼짐'}`;
 export const welcomeContent='반가워요! 저는 Tibo봇이에요.\n이제부터 이 채널에서 Tibo 게시글과 리셋 확인 알림을 보내드릴게요.\n서버 관리자는 아래 메뉴 또는 `/채널`에서 종류별로 채널을 바꾸거나 알림을 끌 수 있어요.';
 const needsSetup='(setup_complete=0 OR reselect_needed=1)';
-
-export async function discordApi(env,path,options={}) {
-  const response=await fetch('https://discord.com/api/v10'+path,{...options,redirect:'manual',headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN,'Content-Type':'application/json'},signal:AbortSignal.timeout(15000)});
-  if(!response.ok){
-    const error=new Error('Discord API failed');error.status=response.status;
-    if(response.status===429){
-      const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));
-      const delays=[data?.retry_after,response.headers.get('Retry-After')].map(Number).filter(value=>Number.isFinite(value)&&value>0);
-      // 더 긴 대기 지시를 우선하며 응답 원문이나 토큰은 오류에 담지 않는다.
-      error.retryAfter=delays.length?Math.ceil(Math.max(...delays)):60;
-    }else if(response.status===404){
-      const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));
-      if(data.code===10003)error.discordCode=10003;
-    }else await response.body?.cancel();
-    throw error;
-  }
-  return JSON.parse(await readLimitedText(response,1048576));
-}
 
 export function memberPermissions(guild,roles,member) {
   if(guild.owner_id===member.user?.id)return 8n;
@@ -56,7 +41,8 @@ export async function seedLegacyGuild(env) {
 
 export async function configureGuild(env,job) {
   const type=job.notificationType??'both',off=job.disable===true;
-  if(!notificationTypes.includes(type)||![job.guildId,job.userId,job.interactionId].every(validId)||(!off&&!validId(job.channelId)))return '올바른 서버와 알림 종류·채널을 선택해 주세요.';
+  const briefing=type==='briefing' && env.X_NEWS_ENABLED==='true';
+  if((!briefing && !notificationTypes.includes(type))||![job.guildId,job.userId,job.interactionId].every(validId)||(!off&&!validId(job.channelId)))return '올바른 서버와 알림 종류·채널을 선택해 주세요.';
   const [guild,roles,member,bot,channel]=await Promise.all([
     discordApi(env,`/guilds/${job.guildId}`),discordApi(env,`/guilds/${job.guildId}/roles`),discordApi(env,`/guilds/${job.guildId}/members/${job.userId}`),
     off?null:discordApi(env,`/guilds/${job.guildId}/members/${env.DISCORD_APPLICATION_ID}`),off?null:discordApi(env,`/channels/${job.channelId}`),
@@ -65,6 +51,22 @@ export async function configureGuild(env,job) {
   if(!off&&(channel.guild_id!==job.guildId||![0,5].includes(channel.type)))return '이 서버의 텍스트 채널을 선택해 주세요.';
   if(!off&&!canSend(guild,roles,bot,channel))return '선택한 채널에서 봇의 채널 보기·메시지 보내기·링크 임베드 권한을 허용해 주세요. 기존 설정은 유지됩니다.';
   const now=Date.now(),channelId=off?null:job.channelId;
+  if(briefing){
+    const previous=await env.DB.prepare('SELECT accounts FROM news_subscriptions WHERE guild_id=?').bind(job.guildId).first();
+    const accounts=briefingAccounts(job.accounts??previous?.accounts);
+    if(!accounts)return '공개 X 계정 1~8개를 쉼표로 구분해 주세요. Tibo는 별도 게시글 알림에서 관리해요.';
+    if(!off){
+      try{await findNewsHook(env,job.guildId,channelId,'X News');}
+      catch(error){if(error.status===403)return '이 채널에서 봇에 웹후크 관리 권한을 허용한 뒤 다시 설정해 주세요.';throw error;}
+    }
+    const saved=await env.DB.prepare(`INSERT INTO news_subscriptions VALUES(?,?,?,?,?)
+      ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id,accounts=excluded.accounts,
+        configured_at=excluded.configured_at,event_id=excluded.event_id
+      WHERE CAST(excluded.event_id AS INTEGER)>CAST(event_id AS INTEGER) RETURNING guild_id`)
+      .bind(job.guildId,channelId,accounts.join(','),now,job.interactionId).first();
+    if(!saved)return '이미 처리했거나 더 최근의 브리핑 설정이 있어요.';
+    return off?'X 브리핑을 껐어요.':`매일 18시(KST), <#${channelId}>에 기술 소식을 최대 3건 보내요. 구독 계정은 ${accounts.map(a=>'@'+a).join(', ')}예요.`;
+  }
   const types=type==='both'?['posts','resets']:[type];
   // 종류별 요청 순서를 비교한다. 한 종류의 새 요청이 다른 종류의 설정을 막지 않는다.
   const assignments=[],guards=[],values=[];
@@ -106,6 +108,7 @@ export async function configureGuild(env,job) {
 export async function recordGuildEvent(env,type,guildId,unavailable=false) {
   if(!validId(guildId)||unavailable)return;
   if(type==='GUILD_DELETE'){
+    if(env.X_NEWS_ENABLED==='true')await env.DB.prepare('DELETE FROM news_subscriptions WHERE guild_id=?').bind(guildId).run();
     await env.DB.prepare('UPDATE guild_settings SET active=0,channel_id=NULL,reset_channel_id=NULL,setup_complete=0,reselect_needed=0,welcome_message_id=NULL,welcome_channel_id=NULL WHERE guild_id=?').bind(guildId).run();return;
   }
   await seedLegacyGuild(env);
@@ -115,6 +118,7 @@ export async function recordGuildEvent(env,type,guildId,unavailable=false) {
 
 export async function recordChannelDeletion(env,guildId,channelId) {
   if(!validId(guildId)||!validId(channelId))return;
+  if(env.X_NEWS_ENABLED==='true')await env.DB.prepare('UPDATE news_subscriptions SET channel_id=NULL WHERE guild_id=? AND channel_id=?').bind(guildId,channelId).run();
   // 삭제된 목적지에 해당하는 종류만 중단한다. 다른 채널의 구독은 유지한다.
   const [changed]=await env.DB.batch([
     env.DB.prepare(`UPDATE guild_settings SET
@@ -166,7 +170,7 @@ export async function sendWelcome(env,guildId,reselect=false) {
       if(!current)return;
       try{
         const message=await discordApi(env,`/channels/${channel.id}/messages`,{method:'POST',body:JSON.stringify({
-          ...(reselect?{embeds:[{title:'알림 채널을 다시 선택해 주세요',description:'삭제된 채널의 알림만 일시 중지했어요. 다른 채널의 알림은 유지됩니다.\n서버 관리자는 아래에서 새 채널을 선택하거나 `/채널`을 사용해 주세요.',color:0xFEE75C}]}:{content:welcomeContent}),
+          ...(reselect?{embeds:[{title:'알림 채널을 다시 선택해 주세요',description:'삭제된 채널의 알림만 일시 중지했어요. 다른 채널의 알림은 유지됩니다.\n서버 관리자는 아래에서 새 채널을 선택하거나 `/채널`을 사용해 주세요.',color:0xFEE75C}]}:{content:env.X_NEWS_ENABLED==='true'?'반가워요! X News예요. 이 채널에서 Tibo 게시글과 확인된 Codex 리셋 소식을 전해요. 서버 관리자는 /채널에서 알림을 나누거나 X 브리핑을 추가할 수 있어요.':welcomeContent}),
           components:channelMenu(),allowed_mentions:{parse:[]},nonce,enforce_nonce:true,
         })});
         // 신규 서버만 두 종류를 기본 채널에 연결한다. 재선택 안내는 사용자의 꺼짐 설정을 켜지 않는다.

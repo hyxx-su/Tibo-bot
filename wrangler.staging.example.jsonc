@@ -1,0 +1,19 @@
+{
+  "name": "x-news-staging",
+  "main": "src/briefing-staging.js",
+  "compatibility_date": "2026-07-30",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {"crons":["*/5 9 * * *"]},
+  "vars": {
+    "DISCORD_APPLICATION_ID": "YOUR_APP_ID",
+    "X_NEWS_ENABLED": "true",
+    "X_NEWS_TEST_GUILD_ID": "YOUR_TEST_GUILD_ID",
+    "X_NEWS_TEST_CHANNEL_ID": "YOUR_TEST_CHANNEL_ID"
+  },
+  "d1_databases": [{"binding":"DB","database_name":"x-news-staging-db","database_id":"00000000-0000-0000-0000-000000000000"}],
+  "queues": {
+    "producers":[{"binding":"PROBE_JOBS","queue":"x-news-staging-jobs"}],
+    "consumers":[{"queue":"x-news-staging-jobs","max_batch_size":1,"max_retries":2}]
+  }
+}

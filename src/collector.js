@@ -1,5 +1,5 @@
 import {readLimitedText} from './input.js';
-const author='thsottiaux';
+const tibo='thsottiaux';
 
 function postReference(href) {
   const match=href?.match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d{1,20})(?:[#?]|$)/);
@@ -10,7 +10,7 @@ function contextSource(row,relation) {
   return {id:row.id,author:row.author,text:row.text,date:row.date,relation};
 }
 
-export async function parseTimelinePage(response) {
+export async function parseTimelinePage(response,author=tibo) {
   const rows=[];
   let current;
   let nextCursor=null;
@@ -71,7 +71,8 @@ export async function parseTimeline(response) {
   return (await parseTimelinePage(response)).posts;
 }
 
-export async function collectTimelinePage(baseUrl='https://x.noodl3.net',cursor=null) {
+export async function collectTimelinePage(baseUrl='https://x.noodl3.net',cursor=null,author=tibo) {
+  if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
   const url=new URL(`/${author}/with_replies`,baseUrl);
   if(url.protocol!=='https:'||url.hostname!=='x.noodl3.net'||url.username||url.password||url.port)throw new Error('The source must use HTTPS');
   if(cursor)url.searchParams.set('cursor',cursor);
@@ -80,7 +81,7 @@ export async function collectTimelinePage(baseUrl='https://x.noodl3.net',cursor=
     signal:AbortSignal.timeout(20000),
   });
   if(!response.ok){await response.body?.cancel();throw new Error('Post source unavailable: '+response.status);}
-  const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)));
+  const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)),author);
   if(!page.posts.length||page.posts.some(post=>!post.date||(!post.text.trim()&&!post.hasMedia)))throw new Error('Post source returned no complete post');
   return page;
 }
