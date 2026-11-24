@@ -6,6 +6,16 @@ import {webhookDelivery} from './news-webhook.js';
 const defaultAccounts='poteto,elonmusk,theo';
 const dayMs=86400000;
 
+// 같은 코드로 격리 서버의 리허설만 앞당길 수 있다. 일반 구독은 한국시간 18시에 발행한다.
+function editionHour(env) {
+  const hour=env.X_NEWS_TEST_GUILD_ID?env.X_NEWS_TEST_UTC_HOUR:undefined;
+  return /^([01]?[0-9]|2[0-3])$/.test(hour??'')?Number(hour):9;
+}
+
+function editionEnd(day,env) {
+  return Date.parse(day+'T'+String(editionHour(env)).padStart(2,'0')+':00:00Z');
+}
+
 export function briefingAccounts(value=defaultAccounts) {
   if(typeof value!=='string'||value.length>180)return null;
   const accounts=[...new Set(value.trim().toLowerCase().split(/[\s,]+/).map(s=>s.replace(/^@/,'')))];
@@ -60,12 +70,12 @@ export function briefingPayload(day,items) {
 export async function scheduleBriefings(env,now) {
   if(env.X_NEWS_ENABLED!=='true')return;
   const date=new Date(now);
-  if(date.getUTCHours()!==9 || date.getUTCMinutes()%5!==0)return;
+  if(date.getUTCHours()!==editionHour(env) || date.getUTCMinutes()%5!==0)return;
   const day=date.toISOString().slice(0,10);
   const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM news_subscriptions s
     WHERE channel_id IS NOT NULL AND configured_at<=? AND NOT EXISTS(
       SELECT 1 FROM news_receipts r WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
-    .bind(Date.parse(day+'T09:00:00Z'),'brief:'+day).all();
+    .bind(editionEnd(day,env),'brief:'+day).all();
   const accounts=new Set(results.flatMap(row=>row.accounts.split(',')));
   const ready=accounts.size?(await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all()).results:[];
   for(const edition of ready)accounts.delete(edition.author);
@@ -79,7 +89,7 @@ export async function scheduleBriefings(env,now) {
 export async function processBriefJob(message,env) {
   const {kind,author,guild,day}=message.body??{};
   if(!['brief-account','brief-send'].includes(kind))return false;
-  const end=Date.parse(day+'T09:00:00Z');
+  const end=editionEnd(day,env);
   if(env.X_NEWS_ENABLED!=='true'||!Number.isFinite(end)||Date.now()<end||Date.now()-end>3600000){message.ack();return true;}
   try{
     if(kind==='brief-account'){
@@ -102,6 +112,7 @@ export async function processBriefJob(message,env) {
           .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
         if(items.length){
           const payload=briefingPayload(day,items);
+          if(env.X_NEWS_TEST_GUILD_ID)payload.embeds[0].title='X 브리핑 · 테스트 서버';
           await webhookDelivery(env,{guild,channel:row.channel_id,name:'X News',key:'brief:'+day,
             payload,marker:payload.embeds[0].footer.text,stillEnabled:()=>env.DB.prepare('SELECT 1 FROM news_subscriptions WHERE guild_id=? AND channel_id=? AND event_id=?').bind(guild,row.channel_id,row.event_id).first()});
         }
