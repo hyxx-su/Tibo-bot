@@ -3,7 +3,7 @@ import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
 import {webhookDelivery} from './news-webhook.js';
 
-const defaultAccounts='poteto,elonmusk,theo';
+const defaultAccounts='poteto,elonmusk,theo,bcherny,officiallogank';
 const dayMs=86400000;
 const sourceGraceMs=5*60000;
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
