@@ -4,18 +4,15 @@ import {publishedTimestamp} from './reset-time.js';
 import {webhookDelivery} from './news-webhook.js';
 
 const defaultAccounts='poteto,elonmusk,theo,bcherny,officiallogank';
-const dayMs=86400000;
+const editionIntervalMs=12*3600000;
+// 한국시간 08:30과 20:30은 UTC 23:30과 11:30이다.
+const utcOffsetMs=(11*60+30)*60000;
+const recoveryMs=3600000;
 const sourceGraceMs=5*60000;
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
 
-// 같은 코드로 격리 서버의 리허설만 앞당길 수 있다. 일반 구독은 한국시간 18시에 발행한다.
-function editionHour(env) {
-  const hour=env.X_NEWS_TEST_GUILD_ID?env.X_NEWS_TEST_UTC_HOUR:undefined;
-  return /^([01]?[0-9]|2[0-3])$/.test(hour??'')?Number(hour):9;
-}
-
-function editionEnd(day,env) {
-  return Date.parse(day+'T'+String(editionHour(env)).padStart(2,'0')+':00:00Z');
+function latestEdition(now) {
+  return Math.floor((now-utcOffsetMs)/editionIntervalMs)*editionIntervalMs+utcOffsetMs;
 }
 
 export function briefingAccounts(value=defaultAccounts) {
@@ -26,7 +23,7 @@ export function briefingAccounts(value=defaultAccounts) {
 
 export function briefingCandidates(posts,author,end) {
   return posts.filter(p=>p.author===author && /^\d{1,20}$/.test(p.id) && p.text?.trim() &&
-    publishedTimestamp(p)>end-dayMs && publishedTimestamp(p)<=end)
+    publishedTimestamp(p)>end-editionIntervalMs && publishedTimestamp(p)<=end)
     .sort((a,b)=>publishedTimestamp(b)-publishedTimestamp(a)).slice(0,12);
 }
 
@@ -108,27 +105,28 @@ export function briefingStatus(row){
 export async function scheduleBriefings(env,now) {
   if(env.X_NEWS_ENABLED!=='true')return;
   const date=new Date(now);
-  if(date.getUTCHours()!==editionHour(env) || date.getUTCMinutes()%5!==0)return;
-  const day=date.toISOString().slice(0,10);
+  const end=latestEdition(date.getTime());
+  if(now-end>=recoveryMs || date.getUTCMinutes()%5!==0)return;
+  const day=new Date(end).toISOString();
   const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM (${briefingRoutes}) s
     WHERE enabled=1 AND channel_id IS NOT NULL AND configured_at<=? AND NOT EXISTS(
       SELECT 1 FROM news_receipts r WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
-    .bind(defaultAccounts,editionEnd(day,env),'brief:'+day).all();
+    .bind(defaultAccounts,end,'brief:'+day).all();
   const accounts=new Set(results.flatMap(row=>row.accounts.split(',')));
   const ready=accounts.size?(await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all()).results:[];
   for(const edition of ready)accounts.delete(edition.author);
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
   jobs.push(...results.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:30})));
   for(let i=0;i<jobs.length;i+=100)await env.PROBE_JOBS.sendBatch(jobs.slice(i,i+100));
-  if(date.getUTCMinutes()===0)await env.DB.batch(['news_editions','news_source_leases'].map(table=>
+  if(now-end<60000)await env.DB.batch(['news_editions','news_source_leases'].map(table=>
     env.DB.prepare(`DELETE FROM ${table} WHERE day < date(?,'-7 days')`).bind(day)));
 }
 
 export async function processBriefJob(message,env) {
   const {kind,author,guild,day}=message.body??{};
   if(!['brief-account','brief-send'].includes(kind))return false;
-  const end=editionEnd(day,env);
-  if(env.X_NEWS_ENABLED!=='true'||!Number.isFinite(end)||Date.now()<end||Date.now()-end>3600000){message.ack();return true;}
+  const end=Date.parse(day);
+  if(env.X_NEWS_ENABLED!=='true'||end!==latestEdition(end)||Date.now()<end||Date.now()-end>=recoveryMs){message.ack();return true;}
   try{
     if(kind==='brief-account'){
       if(!await env.DB.prepare('SELECT 1 FROM news_editions WHERE day=? AND author=?').bind(day,author).first()){
@@ -149,9 +147,10 @@ export async function processBriefJob(message,env) {
         const items=results.map(r=>JSON.parse(r.result)).filter(item=>item && item.time>=row.configured_at)
           .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
         if(items.length){
-          const payload=briefingPayload(day,items);
+          const localDay=new Date(end+9*3600000).toISOString().slice(0,10);
+          const payload=briefingPayload(localDay,items);
           await webhookDelivery(env,{guild,channel:row.channel_id,name:'X News',key:'brief:'+day,
-            payload,marker:dateFormat.format(new Date(day+'T00:00:00Z')),stillEnabled:async()=>{
+            payload,marker:dateFormat.format(new Date(end)),stillEnabled:async()=>{
               const current=await briefingRoute(env.DB,guild);
               return current?.enabled===1 && current.channel_id===row.channel_id && current.event_id===row.event_id && current.configured_at===row.configured_at;
             }});
