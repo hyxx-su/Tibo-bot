@@ -48,7 +48,13 @@ export async function selectBrief(env,author,posts) {
         type:'OBJECT',properties:{id:string,title:string,summary:string,evidence:string,topic:{type:'STRING',enum:topics}},required:['id','title','summary','evidence','topic']}},
     }),
   });
-  if(!response.ok){await response.body?.cancel();throw new Error('Briefing analysis HTTP '+response.status);}
+  if(!response.ok){
+    await response.body?.cancel();
+    const error=new Error('Briefing analysis unavailable');
+    error.code='model_http';error.status=response.status;
+    error.retryAfter=Math.min(86400,Math.max(0,Number(response.headers.get('Retry-After'))||0));
+    throw error;
+  }
   const data=JSON.parse(await readLimitedText(response,65536));
   const result=JSON.parse((data.candidates?.[0]?.content?.parts??[]).filter(p=>!p.thought).map(p=>p.text).join(''));
   if(result.id==='')return null;
@@ -129,7 +135,10 @@ export async function processBriefJob(message,env) {
     }
     message.ack();
   }catch(error){
-    console.log(JSON.stringify({event:'briefing-retry',kind,status:error.status??null}));
+    const mirrorStatus=/^Post source unavailable: (\d{3})$/.exec(error.message);
+    const errors={'Unsupported briefing summary':'evidence','Briefing lost attribution scope':'attribution','Waiting for source':'awaiting_source'};
+    const reason=errors[error.message]??(mirrorStatus?'source_http':error.code==='model_http'?'model_http':'external_or_storage');
+    console.log(JSON.stringify({event:'briefing-retry',kind,reason,status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null)}));
     if(message.attempts<3)message.retry({delaySeconds:Math.max(60,error.retryAfter??0)});else message.ack();
   }
   return true;
