@@ -170,7 +170,7 @@ export async function sendWelcome(env,guildId,reselect=false) {
       if(!current)return;
       try{
         const message=await discordApi(env,`/channels/${channel.id}/messages`,{method:'POST',body:JSON.stringify({
-          ...(reselect?{embeds:[{title:'알림 채널을 다시 선택해 주세요',description:'삭제된 채널의 알림만 일시 중지했어요. 다른 채널의 알림은 유지됩니다.\n서버 관리자는 아래에서 새 채널을 선택하거나 `/채널`을 사용해 주세요.',color:0xFEE75C}]}:{content:env.X_NEWS_ENABLED==='true'?'반가워요! X News예요. 이 채널에서 Tibo 게시글과 확인된 Codex 리셋 소식을 전해요. 서버 관리자는 /채널에서 알림을 나누거나 X 브리핑을 추가할 수 있어요.':welcomeContent}),
+          ...(reselect?{embeds:[{title:'알림 채널을 다시 선택해 주세요',description:'삭제된 채널의 알림만 일시 중지했어요. 다른 채널의 알림은 유지됩니다.\n서버 관리자는 아래에서 새 채널을 선택하거나 `/채널`을 사용해 주세요.',color:0xFEE75C}]}:{content:env.X_NEWS_ENABLED==='true'?'반가워요! Tibo예요. 이 채널에서 Tibo 게시글과 확인된 Codex 리셋 소식을 전해요. 서버 관리자는 /채널에서 알림을 나누거나 X 브리핑을 추가할 수 있어요.':welcomeContent}),
           components:channelMenu(),allowed_mentions:{parse:[]},nonce,enforce_nonce:true,
         })});
         // 신규 서버만 두 종류를 기본 채널에 연결한다. 재선택 안내는 사용자의 꺼짐 설정을 켜지 않는다.
