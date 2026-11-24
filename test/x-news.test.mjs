@@ -168,7 +168,7 @@ test('일간 카드에 넓은 제목 간격·날짜·실제 건수·작성자 �
   const card=briefingPayload(day,[{...article,topic:'개발 도구'},article]);
   assert.equal(card.flags,32768);
   const parts=card.components[0].components;
-  assert.equal(parts[0].content,'## 𝕏 데일리 뉴스');
+  assert.equal(parts[0].content,'## 𝕏 Daily News');
   assert.equal(parts[1].content,'-# 2026년 11월 24일 화요일 · 주요 소식 2건');
   assert.equal(parts.filter(p=>p.type===14).length,3);
   assert.equal(parts[3].content.split('\n').at(-1),'-# [@author](https://x.com/author)');
