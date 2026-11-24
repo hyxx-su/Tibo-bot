@@ -198,9 +198,9 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   const keys=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);
   env.DISCORD_PUBLIC_KEY=Buffer.from(await crypto.subtle.exportKey('raw',keys.publicKey)).toString('hex');
   let sequence=100;
-  async function invoke(options,command='채널'){
+  async function invoke(options,command='채널',overrides={}){
     const raw=JSON.stringify({id:String(++sequence),token:'fixture',type:2,application_id:'1',guild_id:'2',
-      member:{user:{id:'9'},permissions:'32'},data:{name:command,options:command==='채널'?[{name:'종류',value:'briefing'},...options]:options}});
+      member:{user:{id:'9'},permissions:'32'},data:{name:command,options:command==='채널'?[{name:'종류',value:'briefing'},...options]:options},...overrides});
     const ts=String(Math.floor(Date.now()/1000));
     const sig=Buffer.from(await crypto.subtle.sign('Ed25519',keys.privateKey,new TextEncoder().encode(ts+raw))).toString('hex');
     const req=new Request('https://staging.invalid/discord',{method:'POST',headers:{'X-Signature-Timestamp':ts,'X-Signature-Ed25519':sig},body:raw});
@@ -220,6 +220,18 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   assert.equal((await env.DB.prepare('SELECT channel_id FROM news_subscriptions').first()).channel_id,null);
   await env.DB.prepare("UPDATE guild_settings SET channel_id='4' WHERE guild_id='2'").run();
   assert.equal((await briefingRoute(env.DB,'2')).channel_id,'4');
+  const menu=await invoke([],'채널',{data:{name:'채널',options:[]}});
+  const picker=menu.data.components.flatMap(row=>row.components).find(c=>c.custom_id==='tibo:channel:briefing');
+  assert.deepEqual(picker.channel_types,[0,5]);
+  const subcommand={type:1,name:'채널'};
+  assert.equal((await invoke([subcommand],'브리핑')).type,4);
+  assert.equal(jobs.length,0);
+  const choose=[{...subcommand,options:[{type:7,name:'채널',value:'3'}]}];
+  assert.equal((await invoke(choose,'브리핑')).type,5);
+  assert.match(await configureGuild(env,jobs.shift()),/<#3>/);
+  assert.equal((await env.DB.prepare('SELECT channel_id FROM guild_settings').first()).channel_id,'4');
+  assert.equal((await invoke([],'채널',{type:3,data:{custom_id:picker.custom_id,values:['3']}})).type,5);
+  assert.match(await configureGuild(env,jobs.shift()),/<#3>/);
   assert.equal((await invoke([{name:'채널',value:'3'}])).type,5);
   await configureGuild(env,jobs.shift());
   assert.equal((await invoke([{name:'계정',value:'@author'}])).type,5);
