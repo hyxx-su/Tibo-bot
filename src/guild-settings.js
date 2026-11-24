@@ -88,12 +88,12 @@ export async function configureGuild(env,job) {
     if(!saved&&keepChannel)return '이미 처리했거나 더 최근의 브리핑 설정이 있어요.';
     if(off)return 'X 브리핑을 껐어요.';
     const route=await briefingRoute(env.DB,job.guildId);
-    const status='Daily News: '+briefingStatus(route);
-    if(keepChannel)return status;
+    if(keepChannel)return 'Daily News: '+briefingStatus(route);
     // 저장 직후 발송이 실패하면 같은 요청만 기존 nonce로 재시도한다.
     if(route?.event_id!==job.interactionId||route.channel_id!==channelId||!route.enabled)
       return '더 최근의 브리핑 설정이 있어요.';
-    return confirmChannel(env,job.interactionId,channelId,'Daily News',status);
+    return confirmChannel(env,job.interactionId,channelId,'Daily News',
+      `이제 <#${channelId}>에서 Daily News 알림을 보내드릴게요!\n채널을 바꾸려면 /브리핑 채널을, 알림을 끄려면 /브리핑 끄기를 사용해 주세요.`);
   }
   const types=type==='both'?['posts','resets']:[type];
   // 종류별 요청 순서를 비교한다. 한 종류의 새 요청이 다른 종류의 설정을 막지 않는다.
