@@ -39,6 +39,19 @@ export async function seedLegacyGuild(env) {
   if(validId(env.DISCORD_TEST_GUILD_ID)&&validId(channel))await env.DB.prepare('INSERT OR IGNORE INTO guild_settings (guild_id,channel_id,reset_channel_id,setup_complete) VALUES (?,?,?,1)').bind(env.DISCORD_TEST_GUILD_ID,channel,channel).run();
 }
 
+async function confirmChannel(env,interactionId,channelId,label,successContent) {
+  try{
+    await discordApi(env,`/channels/${channelId}/messages`,{method:'POST',body:JSON.stringify({
+      embeds:[{title:'✅ 알림 채널 설정 완료',description:`이제부터 이 채널에서 ${label} 알림을 보내드릴게요.`,color:0x57F287}],
+      allowed_mentions:{parse:[]},nonce:'c'+interactionId,enforce_nonce:true,
+    })});
+  }catch(error){
+    if([403,404].includes(error.status))return `${label} 알림 채널은 <#${channelId}>로 저장됐지만, 해당 채널에 확인 메시지를 보내지 못했습니다. 봇의 채널 보기·메시지 보내기·링크 임베드 권한을 확인해 주세요.`;
+    error.setupSaved=true;throw error;
+  }
+  return successContent;
+}
+
 export async function configureGuild(env,job) {
   const type=job.notificationType??'both',off=job.disable===true;
   const briefing=type==='briefing' && env.X_NEWS_ENABLED==='true';
@@ -72,10 +85,15 @@ export async function configureGuild(env,job) {
       WHERE CAST(excluded.event_id AS INTEGER)>CAST(event_id AS INTEGER) RETURNING guild_id`)
       .bind(job.guildId,keepChannel?null:channelId,accounts.join(','),configuredAt,job.interactionId,off?0:1,
         Number(keepChannel),Number(job.accounts!==undefined),Number(accountsOnly),Number(job.briefingToggle===true)).first();
-    if(!saved)return '이미 처리했거나 더 최근의 브리핑 설정이 있어요.';
+    if(!saved&&keepChannel)return '이미 처리했거나 더 최근의 브리핑 설정이 있어요.';
     if(off)return 'X 브리핑을 껐어요.';
     const route=await briefingRoute(env.DB,job.guildId);
-    return 'Daily News: '+briefingStatus(route);
+    const status='Daily News: '+briefingStatus(route);
+    if(keepChannel)return status;
+    // 저장 직후 발송이 실패하면 같은 요청만 기존 nonce로 재시도한다.
+    if(route?.event_id!==job.interactionId||route.channel_id!==channelId||!route.enabled)
+      return '더 최근의 브리핑 설정이 있어요.';
+    return confirmChannel(env,job.interactionId,channelId,'Daily News',status);
   }
   const types=type==='both'?['posts','resets']:[type];
   // 종류별 요청 순서를 비교한다. 한 종류의 새 요청이 다른 종류의 설정을 막지 않는다.
@@ -103,16 +121,7 @@ export async function configureGuild(env,job) {
   if(!saved)return '더 최근의 채널 설정이 있어 이 요청은 적용하지 않았습니다. /채널으로 확인해 주세요.';
   const label=notificationLabel(type);
   if(off)return `${label} 알림을 껐어요. 다시 받으려면 /채널에서 채널을 선택해 주세요.`;
-  try{
-    await discordApi(env,`/channels/${channelId}/messages`,{method:'POST',body:JSON.stringify({
-      embeds:[{title:'✅ 알림 채널 설정 완료',description:`이제부터 이 채널에서 ${label} 알림을 보내드릴게요.`,color:0x57F287}],
-      allowed_mentions:{parse:[]},nonce:'c'+job.interactionId,enforce_nonce:true,
-    })});
-  }catch(error){
-    if([403,404].includes(error.status))return `${label} 알림 채널은 <#${channelId}>로 저장됐지만, 해당 채널에 확인 메시지를 보내지 못했습니다. 봇의 채널 보기·메시지 보내기·링크 임베드 권한을 확인해 주세요.`;
-    error.setupSaved=true;throw error;
-  }
-  return `이제 <#${channelId}>에서 ${label} 알림을 보내드릴게요!\n다른 채널로 바꾸거나 끄려면 /채널을 사용해 주세요.`;
+  return confirmChannel(env,job.interactionId,channelId,label,`이제 <#${channelId}>에서 ${label} 알림을 보내드릴게요!\n다른 채널로 바꾸거나 끄려면 /채널을 사용해 주세요.`);
 }
 
 export async function recordGuildEvent(env,type,guildId,unavailable=false) {
