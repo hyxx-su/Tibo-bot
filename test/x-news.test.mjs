@@ -9,6 +9,7 @@ import {configureGuild} from '../src/guild-settings.js';
 const end=Date.UTC(2026,10,24,11,30),day='2026-11-24',edition=new Date(end).toISOString();
 const source={id:'123',author:'author',text:'Everyone I know wanted the tool back',date:new Date(end-3600000).toISOString()};
 const article={id:'123',author:'author',time:end-3600000,title:'도구 복귀 요청',summary:'도구가 다시 나오길 바란다고 전했다.'};
+const briefingChannelReply='이제 <#3>에서 Daily News 알림을 보내드릴게요!\n채널을 바꾸려면 /브리핑 채널을, 알림을 끄려면 /브리핑 끄기를 사용해 주세요.';
 const migrationFiles=['0003_guild_channels','0006_notification_channels','0007_x_news','0008_briefing_enabled'];
 const migration=(await Promise.all(migrationFiles.map(name=>readFile(new URL('../migrations/'+name+'.sql',import.meta.url),'utf8')))).join('\n');
 async function staging(t){
@@ -125,7 +126,7 @@ test('429의 대기 시간 이후 재발송하고 권한 부족 시 구독을 �
 test('관리자 설정 순서와 권한을 검증하고 중지한 구독을 옛 요청으로 되살리지 않는다',async t=>{
   const env=await staging(t),{state}=discordFixture(t);
   const job={guildId:'2',channelId:'3',userId:'9',interactionId:'101',notificationType:'briefing',accounts:'@author'};
-  assert.equal(await configureGuild(env,job),'Daily News: 켜짐 · <#3>');
+  assert.equal(await configureGuild(env,job),briefingChannelReply);
   assert.match(await configureGuild(env,{...job,disable:true,interactionId:'103'}),/껐어요/);
   await configureGuild(env,{...job,interactionId:'102'});
   assert.deepEqual(await env.DB.prepare('SELECT channel_id,enabled FROM news_subscriptions').first(),{channel_id:'3',enabled:0});
@@ -140,7 +141,7 @@ test('전용 채널을 지정하면 계정 없는 확인 카드를 보내고 같
   const before=await briefingRoute(env.DB,'2');
   assert.equal(before.channel_id,'3');
   state.noticeStatus=null;
-  for(let i=0;i<2;i++)assert.equal(await configureGuild(env,job),'Daily News: 켜짐 · <#3>');
+  for(let i=0;i<2;i++)assert.equal(await configureGuild(env,job),briefingChannelReply);
   assert.equal((await briefingRoute(env.DB,'2')).configured_at,before.configured_at);
   const [notice]=messages;
   assert.deepEqual(notice.embeds,[{title:'✅ 알림 채널 설정 완료',description:'이제부터 이 채널에서 Daily News 알림을 보내드릴게요.',color:0x57F287}]);
@@ -259,10 +260,10 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   assert.equal(jobs.length,0);
   const choose=[{...subcommand,options:[{type:7,name:'채널',value:'3'}]}];
   assert.equal((await invoke(choose,'브리핑')).type,5);
-  assert.equal(await configureGuild(env,jobs.shift()),'Daily News: 켜짐 · <#3>');
+  assert.equal(await configureGuild(env,jobs.shift()),briefingChannelReply);
   assert.equal((await env.DB.prepare('SELECT channel_id FROM guild_settings').first()).channel_id,'4');
   assert.equal((await invoke([],'채널',{type:3,data:{custom_id:picker.custom_id,values:['3']}})).type,5);
-  assert.equal(await configureGuild(env,jobs.shift()),'Daily News: 켜짐 · <#3>');
+  assert.equal(await configureGuild(env,jobs.shift()),briefingChannelReply);
   assert.equal((await invoke([{name:'채널',value:'3'}])).type,5);
   await configureGuild(env,jobs.shift());
   assert.equal((await invoke([{name:'계정',value:'@author'}])).type,5);
