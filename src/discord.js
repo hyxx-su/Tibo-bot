@@ -31,21 +31,27 @@ export async function handleDiscord(request, env) {
   if(interaction.type===1)return Response.json({type:1});
   if(interaction.application_id!==env.DISCORD_APPLICATION_ID)return privateReply('이 앱의 명령이 아닙니다.');
   const setup=interaction.type===2&&interaction.data?.name==='채널';
+  const briefingCommand=interaction.type===2&&interaction.data?.name==='브리핑';
   const customId=interaction.type===3?interaction.data?.custom_id:null;
   const selection=typeof customId==='string'&&/^tibo:(channel|off):(posts|resets)$/.test(customId);
   const legacy=customId==='tibo:notify-channel';
-  if(setup||selection||legacy){
+  if(setup||briefingCommand||selection||legacy){
     if(!validId(interaction.guild_id)||!interaction.member)return privateReply('서버에서 실행해 주세요.');
     if(!canManage(interaction.member.permissions))return privateReply('알림 설정은 서버 관리 권한이 있는 사용자만 변경할 수 있습니다.');
     const options=Array.isArray(interaction.data.options)?interaction.data.options:[];
-    const notificationType=selection?customId.split(':')[2]:options.find(option=>option.name==='종류')?.value??'both';
-    const disable=selection?customId.startsWith('tibo:off:'):options.find(option=>option.name==='끄기')?.value===true;
+    const action=briefingCommand?options[0]?.name:null;
+    if(briefingCommand){
+      if(env.X_NEWS_ENABLED!=='true')return privateReply('이 서버에서는 Daily News를 아직 사용할 수 없어요.');
+      if(options.length!==1||options[0]?.type!==1||!['켜기','끄기'].includes(action))return privateReply('/브리핑 켜기 또는 /브리핑 끄기를 사용해 주세요.');
+    }
+    const notificationType=briefingCommand?'briefing':selection?customId.split(':')[2]:options.find(option=>option.name==='종류')?.value??'both';
+    const disable=briefingCommand?action==='끄기':selection?customId.startsWith('tibo:off:'):options.find(option=>option.name==='끄기')?.value===true;
     let channelId=selection?interaction.data.values?.[0]:options.find(option=>option.name==='채널')?.value;
     const accounts=options.find(option=>option.name==='계정')?.value;
     if(accounts!==undefined && notificationType!=='briefing')return privateReply('계정 목록은 X 브리핑에서 설정해 주세요.');
     const briefing=notificationType==='briefing' && env.X_NEWS_ENABLED==='true';
     if(briefing && disable && accounts!==undefined)return privateReply('끄기와 계정 변경을 한 번에 지정할 수 없어요.');
-    if(briefing && !channelId && !disable){
+    if(briefing && !briefingCommand && !channelId && !disable){
       const row=await env.DB.prepare('SELECT channel_id,accounts FROM news_subscriptions WHERE guild_id=?').bind(interaction.guild_id).first();
       if(accounts!==undefined && row?.channel_id)channelId=row.channel_id;
       else return privateReply(row?.channel_id?'브리핑 채널 <#'+row.channel_id+'> · '+row.accounts.split(',').map(a=>'@'+a).join(', '):'X 브리핑이 꺼져 있어요. /채널에서 종류를 X 브리핑으로 선택하고 받을 채널을 지정해 주세요.');
@@ -63,9 +69,9 @@ export async function handleDiscord(request, env) {
         return Response.json({type:4,data:{content,components:channelMenu(),flags:64,allowed_mentions:{parse:[]}}});
       }catch{return privateReply('설정을 읽지 못했습니다. 잠시 후 다시 시도해 주세요.');}
     }
-    if((!disable&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
+    if((!disable&&!briefingCommand&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
     try{
-      await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,...(accounts!==undefined?{accounts}:{}),userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
+      await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,...(briefingCommand?{briefingToggle:true}:{}),...(accounts!==undefined?{accounts}:{}),userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
       return Response.json({type:5,data:{flags:64}});
     }catch{return privateReply('설정을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');}
   }
