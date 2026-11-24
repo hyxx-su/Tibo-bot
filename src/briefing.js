@@ -62,8 +62,13 @@ export async function scheduleBriefings(env,now) {
   const date=new Date(now);
   if(date.getUTCHours()!==9 || date.getUTCMinutes()%5!==0)return;
   const day=date.toISOString().slice(0,10);
-  const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM news_subscriptions WHERE channel_id IS NOT NULL`).all();
+  const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM news_subscriptions s
+    WHERE channel_id IS NOT NULL AND configured_at<=? AND NOT EXISTS(
+      SELECT 1 FROM news_receipts r WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
+    .bind(Date.parse(day+'T09:00:00Z'),'brief:'+day).all();
   const accounts=new Set(results.flatMap(row=>row.accounts.split(',')));
+  const ready=accounts.size?(await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all()).results:[];
+  for(const edition of ready)accounts.delete(edition.author);
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
   jobs.push(...results.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:30})));
   for(let i=0;i<jobs.length;i+=100)await env.PROBE_JOBS.sendBatch(jobs.slice(i,i+100));
