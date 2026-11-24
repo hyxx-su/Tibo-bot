@@ -67,7 +67,7 @@ test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초
 test('24시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 링크를 만든다',()=>{
   const posts=[source,{...source,author:'other'},{...source,id:'../'},{...source,date:new Date(end+1).toISOString()},{...source,date:new Date(end-86400000).toISOString()}];
   assert.deepEqual(briefingCandidates(posts,'author',end),[source]);
-  assert.match(briefingPayload(day,[article]).embeds[0].fields[0].value,/https:\/\/x.com\/author\/status\/123/);
+  assert.match(briefingPayload(day,[article]).components[0].components[3].content,/https:\/\/x.com\/author\/status\/123/);
 });
 
 test('타인 글 ID·근거 없는 인용·제목에서 넓어진 주장 범위를 거부한다',async t=>{
@@ -136,7 +136,7 @@ test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준�
   await processBriefJob(job,env);assert.ok(job.retried);assert.equal(messages.length,0);
   clock.mock.mockImplementation(()=>end+31*60000);
   await processBriefJob(job,env);await processBriefJob(job,env);
-  assert.equal(messages.length,1);assert.equal(messages[0].embeds[0].fields[0].name,'@author');
+  assert.equal(messages.length,1);assert.match(messages[0].components[0].components[3].content,/-# @author/);
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
@@ -162,4 +162,15 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   const result=await invoke([]);assert.match(result.data.content,/@author/);assert.equal(result.data.flags,64);
   assert.equal((await invoke([{name:'끄기',value:true}])).type,5);
   await configureGuild(env,jobs.shift());assert.match((await invoke([])).data.content,/꺼져/);
+});
+
+test('일간 카드에 한국 날짜·실제 건수·분야·기사 사이 구분선을 표시한다',()=>{
+  const card=briefingPayload(day,[{...article,topic:'개발 도구'},article]);
+  assert.equal(card.flags,32768);
+  const parts=card.components[0].components;
+  assert.equal(parts[0].content,'## 𝕏 Daily Briefing');
+  assert.equal(parts[1].content,'-# 2026년 11월 24일 화요일 · 주요 소식 2건');
+  assert.equal(parts.filter(p=>p.type===14).length,3);
+  assert.match(parts[3].content,/-# @author · 개발 도구$/);
+  assert.equal(parts.at(-1).content,'-# X News · AI & Tech Briefing');
 });
