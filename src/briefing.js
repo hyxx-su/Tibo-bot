@@ -5,6 +5,7 @@ import {webhookDelivery} from './news-webhook.js';
 
 const defaultAccounts='poteto,elonmusk,theo';
 const dayMs=86400000;
+const sourceGraceMs=5*60000;
 const topics=['개발 도구','테크 업계','인공지능','연구','제품 업데이트'];
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
 
@@ -123,7 +124,7 @@ export async function processBriefJob(message,env) {
       if(row && row.configured_at<=end){
         const accounts=row.accounts.split(',');
         const {results}=await env.DB.prepare('SELECT result FROM news_editions WHERE day=? AND author IN ('+accounts.map(()=>'?').join(',')+')').bind(day,...accounts).all();
-        if(results.length<accounts.length && Date.now()-end<1800000)throw new Error('Waiting for source');
+        if(results.length<accounts.length && Date.now()-end<sourceGraceMs)throw new Error('Waiting for source');
         const items=results.map(r=>JSON.parse(r.result)).filter(item=>item && item.time>=row.configured_at)
           .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
         if(items.length){
