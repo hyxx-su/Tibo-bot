@@ -74,11 +74,11 @@ export function briefingPayload(day,items) {
   const date=dateFormat.format(new Date(day+'T00:00:00Z'));
   const text=content=>({type:10,content});
   const divider=()=>({type:14,divider:true,spacing:1});
-  const sections=[text('## 𝕏 Daily News'),text('-# '+date+' · 주요 소식 '+stories.length+'건')];
+  const sections=[text('## 𝕏  Daily News'),text('-# '+date+' · 주요 소식 '+stories.length+'건')];
   for(const story of stories){
     if(!/^[a-z0-9_]{1,15}$/.test(story.author)||!/^\d{1,20}$/.test(story.id))throw new Error('Invalid briefing source');
     const url='https://x.com/'+story.author+'/status/'+story.id;
-    const byline='[@'+story.author+'](https://x.com/'+story.author+')';
+    const byline='[`@'+story.author+'`](https://x.com/'+story.author+')';
     sections.push(divider(),text('**['+discordPlainText(story.title)+']('+url+')**\n'+discordPlainText(story.summary)+'\n-# '+byline));
   }
   sections.push(divider(),text('-# X News · AI & Tech Briefing'));
