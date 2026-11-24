@@ -174,3 +174,12 @@ test('일간 카드에 한국 날짜·실제 건수·분야·기사 사이 구�
   assert.match(parts[3].content,/-# @author · 개발 도구$/);
   assert.equal(parts.at(-1).content,'-# X News · AI & Tech Briefing');
 });
+
+test('일간 카드 응답 유실 시 날짜와 소유 웹후크로 기존 메시지 ID를 복구한다',async t=>{
+  const env=await staging(t),{messages,state}=discordFixture(t);
+  const args={...delivery,key:'brief:'+day,name:'X News',marker:'2026년 11월 24일 화요일',payload:briefingPayload(day,[article])};
+  state.fail='lost';
+  await assert.rejects(webhookDelivery(env,args));
+  const id=await webhookDelivery(env,args);
+  assert.equal(id,messages[0].id);assert.equal(state.posts,1);
+});
