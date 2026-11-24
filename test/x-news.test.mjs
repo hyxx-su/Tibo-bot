@@ -136,7 +136,7 @@ test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준�
   await processBriefJob(job,env);assert.ok(job.retried);assert.equal(messages.length,0);
   clock.mock.mockImplementation(()=>end+31*60000);
   await processBriefJob(job,env);await processBriefJob(job,env);
-  assert.equal(messages.length,1);assert.match(messages[0].components[0].components[3].content,/-# @author/);
+  assert.equal(messages.length,1);assert.match(messages[0].components[0].components[3].content,/-# \[@author\]\(https:\/\/x\.com\/author\)$/);
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
@@ -164,14 +164,14 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   await configureGuild(env,jobs.shift());assert.match((await invoke([])).data.content,/꺼져/);
 });
 
-test('일간 카드에 한국 날짜·실제 건수·분야·기사 사이 구분선을 표시한다',()=>{
+test('일간 카드에 넓은 제목 간격·날짜·실제 건수·작성자 프로필 링크를 표시한다',()=>{
   const card=briefingPayload(day,[{...article,topic:'개발 도구'},article]);
   assert.equal(card.flags,32768);
   const parts=card.components[0].components;
-  assert.equal(parts[0].content,'## 𝕏 Daily Briefing');
+  assert.equal(parts[0].content,'## 𝕏 데일리 뉴스');
   assert.equal(parts[1].content,'-# 2026년 11월 24일 화요일 · 주요 소식 2건');
   assert.equal(parts.filter(p=>p.type===14).length,3);
-  assert.match(parts[3].content,/-# @author · 개발 도구$/);
+  assert.equal(parts[3].content.split('\n').at(-1),'-# [@author](https://x.com/author)');
   assert.equal(parts.at(-1).content,'-# X News · AI & Tech Briefing');
 });
 
