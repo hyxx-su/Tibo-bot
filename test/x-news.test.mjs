@@ -39,7 +39,15 @@ function discordFixture(t){
       }
       return Response.json(hooks);
     }
-    if(path==='/channels/3/messages')return Response.json(messages);
+    if(path==='/channels/3/messages'){
+      if(method==='GET')return Response.json(messages);
+      const body=JSON.parse(init.body);
+      if(state.noticeStatus)return Response.json({}, {status:state.noticeStatus});
+      const prior=body.enforce_nonce&&messages.find(m=>m.nonce===body.nonce);
+      if(prior)return Response.json(prior);
+      const sent={id:String(next++),channel_id:'3',...body};
+      messages.push(sent);return Response.json(sent);
+    }
     const id=path.split('/')[2],hook=hooks.find(h=>h.id===id);
     if(!hook)return Response.json({}, {status:404});
     if(method==='GET')return Response.json(hook);
@@ -122,6 +130,29 @@ test('관리자 설정 순서와 권한을 검증하고 중지한 구독을 옛 
   await configureGuild(env,{...job,interactionId:'102'});
   assert.deepEqual(await env.DB.prepare('SELECT channel_id,enabled FROM news_subscriptions').first(),{channel_id:'3',enabled:0});
   state.owner='7';assert.match(await configureGuild(env,{...job,interactionId:'104'}),/서버 관리 권한/);
+});
+
+test('전용 채널을 지정하면 계정 없는 확인 카드를 보내고 같은 요청은 중복 발송하지 않는다',async t=>{
+  const env=await staging(t),{messages,state}=discordFixture(t);
+  const job={guildId:'2',userId:'9',channelId:'3',notificationType:'briefing',interactionId:'101'};
+  state.noticeStatus=503;
+  await assert.rejects(configureGuild(env,job),error=>error.setupSaved===true);
+  const before=await briefingRoute(env.DB,'2');
+  assert.equal(before.channel_id,'3');
+  state.noticeStatus=null;
+  for(let i=0;i<2;i++)assert.equal(await configureGuild(env,job),'Daily News: 켜짐 · <#3>');
+  assert.equal((await briefingRoute(env.DB,'2')).configured_at,before.configured_at);
+  const [notice]=messages;
+  assert.deepEqual(notice.embeds,[{title:'✅ 알림 채널 설정 완료',description:'이제부터 이 채널에서 Daily News 알림을 보내드릴게요.',color:0x57F287}]);
+  assert.deepEqual(notice.allowed_mentions,{parse:[]});
+  assert.equal(notice.nonce,'c101');assert.equal(notice.enforce_nonce,true);
+  await configureGuild(env,{...job,channelId:null,accounts:'author',interactionId:'102'});
+  await configureGuild(env,{...job,disable:true,interactionId:'103'});
+  await configureGuild(env,{...job,channelId:null,briefingToggle:true,interactionId:'104'});
+  await configureGuild(env,job);
+  assert.equal(messages.length,1);
+  state.noticeStatus=403;
+  assert.match(await configureGuild(env,{...job,interactionId:'105'}),/저장됐지만/);
 });
 
 test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준비된 구독은 한 번 발송한다',async t=>{
