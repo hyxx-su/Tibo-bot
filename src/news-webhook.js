@@ -52,15 +52,20 @@ export async function webhookDelivery(env,{guild,channel,key,name,payload,editId
   }else if(!editId){
     // Discord 웹후크에는 nonce 보장이 없다. 응답 유실 시 소유 웹후크와 원문 표식이 모두 맞는 메시지만 복구한다.
     const history=await discordApi(env,'/channels/'+channel+'/messages?limit=100');
-    const match=history.find(m=>m.webhook_id===hook.id && (m.content?.split('\n').includes(marker)||m.embeds?.some(e=>e.footer?.text===marker)));
+    const match=history.find(m=>m.webhook_id===hook.id &&
+      (!m.timestamp || Date.parse(m.timestamp)>=receipt.created_at-5000) &&
+      (m.content?.split('\n').includes(marker) || m.embeds?.some(e=>e.footer?.text===marker) ||
+       m.components?.some(card=>card.type===17 && card.components?.some(part=>part.type===10 && part.content.startsWith('-# '+marker+' · 주요 소식 ')))));
     if(!match)throw new Error('Unconfirmed webhook delivery');
     await db.prepare('UPDATE news_receipts SET message_id=? WHERE channel_id=? AND delivery_key=?').bind(match.id,channel,key).run();
     return match.id;
   }
   const path='/webhooks/'+hook.id+'/'+encodeURIComponent(hook.token)+(editId?'/messages/'+editId:'?wait=true');
-  const response=await fetch('https://discord.com/api/v10'+path,{method:editId?'PATCH':'POST',redirect:'manual',
+  const components=payload.flags===32768;
+  const route=components?path+(editId?'?':'&')+'with_components=true':path;
+  const response=await fetch('https://discord.com/api/v10'+route,{method:editId?'PATCH':'POST',redirect:'manual',
     headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(15000),
-    body:JSON.stringify({...payload,allowed_mentions:{parse:[]}})});
+    body:JSON.stringify({...payload,...(components&&editId?{content:null,embeds:[]}:{}),allowed_mentions:{parse:[]}})});
   if(!response.ok){
     // 4xx 는 발송이 거절된 응답이다. 응답 유실 또는 5xx 때에는 예약을 보존한다.
     if(!editId && [400,401,403,404,429].includes(response.status))
