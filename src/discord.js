@@ -34,7 +34,7 @@ export async function handleDiscord(request, env) {
   const setup=interaction.type===2&&interaction.data?.name==='채널';
   const briefingCommand=interaction.type===2&&interaction.data?.name==='브리핑';
   const customId=interaction.type===3?interaction.data?.custom_id:null;
-  const selection=typeof customId==='string'&&/^tibo:(channel|off):(posts|resets)$/.test(customId);
+  const selection=typeof customId==='string'&&(/^tibo:(channel|off):(posts|resets)$/.test(customId)||customId==='tibo:channel:briefing');
   const legacy=customId==='tibo:notify-channel';
   if(setup||briefingCommand||selection||legacy){
     if(!validId(interaction.guild_id)||!interaction.member)return privateReply('서버에서 실행해 주세요.');
@@ -43,11 +43,15 @@ export async function handleDiscord(request, env) {
     const action=briefingCommand?options[0]?.name:null;
     if(briefingCommand){
       if(env.X_NEWS_ENABLED!=='true')return privateReply('이 서버에서는 Daily News를 아직 사용할 수 없어요.');
-      if(options.length!==1||options[0]?.type!==1||!['켜기','끄기'].includes(action))return privateReply('/브리핑 켜기 또는 /브리핑 끄기를 사용해 주세요.');
+      if(options.length!==1||options[0]?.type!==1||!['켜기','끄기','채널'].includes(action))return privateReply('/브리핑 채널, 켜기 또는 끄기를 선택해 주세요.');
     }
+    const setBriefingChannel=briefingCommand&&action==='채널';
+    const toggleBriefing=briefingCommand&&!setBriefingChannel;
     const notificationType=briefingCommand?'briefing':selection?customId.split(':')[2]:options.find(option=>option.name==='종류')?.value??'both';
     const disable=briefingCommand?action==='끄기':selection?customId.startsWith('tibo:off:'):options.find(option=>option.name==='끄기')?.value===true;
-    const channelId=selection?interaction.data.values?.[0]:options.find(option=>option.name==='채널')?.value;
+    const channelOptions=setBriefingChannel?options[0].options:options;
+    const channelId=selection?interaction.data.values?.[0]:channelOptions?.find(option=>option.name==='채널')?.value;
+    if(setBriefingChannel&&!validId(channelId))return privateReply('브리핑을 받을 채널을 선택해 주세요.');
     const accounts=options.find(option=>option.name==='계정')?.value;
     if(accounts!==undefined && notificationType!=='briefing')return privateReply('계정 목록은 X 브리핑에서 설정해 주세요.');
     const briefing=notificationType==='briefing' && env.X_NEWS_ENABLED==='true';
@@ -68,14 +72,14 @@ export async function handleDiscord(request, env) {
           env.X_NEWS_ENABLED==='true'?briefingRoute(env.DB,interaction.guild_id):null,
         ]);
         let content=channelSettingsContent(settings);
-        if(env.X_NEWS_ENABLED==='true')content+='\nX 브리핑: '+briefingStatus(subscription)+'\n브리핑 계정과 채널은 `/채널`의 종류에서 `X 브리핑`을 선택해 설정해요.';
-        return Response.json({type:4,data:{content,components:channelMenu(),flags:64,allowed_mentions:{parse:[]}}});
+        if(env.X_NEWS_ENABLED==='true')content+='\nX 브리핑: '+briefingStatus(subscription)+'\n전용 채널은 아래에서 선택하거나 `/브리핑 채널`로 지정해요.';
+        return Response.json({type:4,data:{content,components:channelMenu(env.X_NEWS_ENABLED==='true'),flags:64,allowed_mentions:{parse:[]}}});
       }catch{return privateReply('설정을 읽지 못했습니다. 잠시 후 다시 시도해 주세요.');}
     }
-    const useSavedChannel=briefing && channelId===undefined && (briefingCommand||accounts!==undefined);
+    const useSavedChannel=briefing && channelId===undefined && (toggleBriefing||accounts!==undefined);
     if((!disable&&!useSavedChannel&&!validId(channelId))||(disable&&channelId)||!validId(interaction.id)||!validId(interaction.member.user?.id)||typeof interaction.token!=='string'||!interaction.token||interaction.token.length>2048)return privateReply('채널 선택과 알림 끄기 중 하나만 지정해 주세요.');
     try{
-      await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,...(briefingCommand?{briefingToggle:true}:{}),...(accounts!==undefined?{accounts}:{}),userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
+      await env.PROBE_JOBS.send({kind:'discord-configure',guildId:interaction.guild_id,channelId:disable?null:channelId,notificationType,disable,...(toggleBriefing?{briefingToggle:true}:{}),...(accounts!==undefined?{accounts}:{}),userId:interaction.member.user.id,interactionId:interaction.id,interactionToken:interaction.token,expiresAt:Date.now()+14*60*1000});
       return Response.json({type:5,data:{flags:64}});
     }catch{return privateReply('설정을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.');}
   }

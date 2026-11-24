@@ -7,10 +7,10 @@ export {discordApi,validId};
 export const canManage=permissions=>typeof permissions==='string'&&/^\d{1,30}$/.test(permissions)&&(BigInt(permissions)&40n)!==0n;
 export const notificationTypes=['posts','resets','both'];
 export const notificationLabel=type=>type==='posts'?'Tibo 게시글':type==='resets'?'리셋 확인':'게시글·리셋 확인';
-export const channelMenu=()=>['posts','resets'].flatMap(type=>[
+export const channelMenu=(briefing=false)=>['posts','resets'].flatMap(type=>[
   {type:1,components:[{type:8,custom_id:`tibo:channel:${type}`,channel_types:[0,5],placeholder:`${notificationLabel(type)} 알림을 받을 채널`,min_values:1,max_values:1}]},
   {type:1,components:[{type:2,style:2,custom_id:`tibo:off:${type}`,label:`${notificationLabel(type)} 알림 끄기`}]},
-]);
+]).concat(briefing?[{type:1,components:[{type:8,custom_id:'tibo:channel:briefing',channel_types:[0,5],placeholder:'Daily News 브리핑 전용 채널',min_values:1,max_values:1}]}]:[]);
 export const channelSettingsContent=row=>`알림 종류별로 채널을 선택하거나 끌 수 있어요.\n게시글에는 초기화 예정·진행 안내도 포함됩니다.\n\nTibo 게시글: ${row?.channel_id?`<#${row.channel_id}>`:'꺼짐'}\n리셋 확인: ${row?.reset_channel_id?`<#${row.reset_channel_id}>`:'꺼짐'}`;
 export const welcomeContent='반가워요! 저는 Tibo봇이에요.\n이제부터 이 채널에서 Tibo 게시글과 리셋 확인 알림을 보내드릴게요.\n서버 관리자는 아래 메뉴 또는 `/채널`에서 종류별로 채널을 바꾸거나 알림을 끌 수 있어요.';
 const needsSetup='(setup_complete=0 OR reselect_needed=1)';
@@ -180,8 +180,8 @@ export async function sendWelcome(env,guildId,reselect=false) {
       if(!current)return;
       try{
         const message=await discordApi(env,`/channels/${channel.id}/messages`,{method:'POST',body:JSON.stringify({
-          ...(reselect?{embeds:[{title:'알림 채널을 다시 선택해 주세요',description:'삭제된 채널의 알림만 일시 중지했어요. 다른 채널의 알림은 유지됩니다.\n서버 관리자는 아래에서 새 채널을 선택하거나 `/채널`을 사용해 주세요.',color:0xFEE75C}]}:{content:env.X_NEWS_ENABLED==='true'?'반가워요! Tibo예요. 이 채널에서 Tibo 게시글과 확인된 Codex 리셋 소식을 전해요. Daily News도 기본으로 이 채널에 보내요. 서버 관리자는 /브리핑 끄기로 중지하거나 /채널에서 전용 채널을 지정할 수 있어요.':welcomeContent}),
-          components:channelMenu(),allowed_mentions:{parse:[]},nonce,enforce_nonce:true,
+          ...(reselect?{embeds:[{title:'알림 채널을 다시 선택해 주세요',description:'삭제된 채널의 알림만 일시 중지했어요. 다른 채널의 알림은 유지됩니다.\n서버 관리자는 아래에서 새 채널을 선택하거나 `/채널`을 사용해 주세요.',color:0xFEE75C}]}:{content:env.X_NEWS_ENABLED==='true'?'반가워요! Tibo예요. 이 채널에서 Tibo 게시글과 확인된 Codex 리셋 소식을 전해요. Daily News도 기본으로 이 채널에 보내요. 서버 관리자는 /브리핑 끄기로 중지하거나 /브리핑 채널로 전용 채널을 지정할 수 있어요.':welcomeContent}),
+          components:channelMenu(env.X_NEWS_ENABLED==='true'),allowed_mentions:{parse:[]},nonce,enforce_nonce:true,
         })});
         // 신규 서버만 두 종류를 기본 채널에 연결한다. 재선택 안내는 사용자의 꺼짐 설정을 켜지 않는다.
         await env.DB.prepare(`UPDATE guild_settings SET welcome_message_id=?,welcome_channel_id=?,
