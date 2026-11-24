@@ -6,7 +6,7 @@ import {briefingRoute,briefingAccounts,briefingCandidates,briefingPayload,proces
 import {webhookDelivery,findNewsHook} from '../src/news-webhook.js';
 import {configureGuild} from '../src/guild-settings.js';
 
-const end=Date.UTC(2026,10,24,9),day='2026-11-24';
+const end=Date.UTC(2026,10,24,11,30),day='2026-11-24',edition=new Date(end).toISOString();
 const source={id:'123',author:'author',text:'Everyone I know wanted the tool back',date:new Date(end-3600000).toISOString()};
 const article={id:'123',author:'author',time:end-3600000,title:'도구 복귀 요청',summary:'도구가 다시 나오길 바란다고 전했다.'};
 const migrationFiles=['0003_guild_channels','0006_notification_channels','0007_x_news','0008_briefing_enabled'];
@@ -65,8 +65,8 @@ test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초
   for(const bad of ['','x.com/path','thsottiaux',Array.from({length:9},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
 });
 
-test('24시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 링크를 만든다',()=>{
-  const posts=[source,{...source,author:'other'},{...source,id:'../'},{...source,date:new Date(end+1).toISOString()},{...source,date:new Date(end-86400000).toISOString()}];
+test('12시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 링크를 만든다',()=>{
+  const posts=[source,{...source,author:'other'},{...source,id:'../'},{...source,date:new Date(end+1).toISOString()},{...source,date:new Date(end-12*3600000).toISOString()}];
   assert.deepEqual(briefingCandidates(posts,'author',end),[source]);
   assert.match(briefingPayload(day,[article]).components[0].components[3].content,/https:\/\/x.com\/author\/status\/123/);
 });
@@ -131,8 +131,8 @@ test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준�
   for(const guild of ['2','4'])await env.DB.prepare('INSERT INTO news_subscriptions(guild_id,channel_id,accounts,configured_at,event_id) VALUES(?,?,?,?,?)').bind(guild,'3','author,other',end-7200000,'100').run();
   await scheduleBriefings(env,end-60000);assert.equal(queued.length,0);
   await scheduleBriefings(env,end);assert.equal(queued.filter(j=>j.body.kind==='brief-account').length,2);
-  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(day,'author',JSON.stringify(article)).run();
-  const job={body:{kind:'brief-send',day,guild:'2'},attempts:1,ack(){},retry(){this.retried=true;}};
+  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'author',JSON.stringify(article)).run();
+  const job={body:{kind:'brief-send',day:edition,guild:'2'},attempts:1,ack(){},retry(){this.retried=true;}};
   const clock=t.mock.method(Date,'now',()=>end+60000);
   await processBriefJob(job,env);assert.ok(job.retried);assert.equal(messages.length,0);
   clock.mock.mockImplementation(()=>end+31*60000);
@@ -150,7 +150,7 @@ test('미설정 서버에도 발송하고 발송 대기 중에 끈 서버는 제
   assert.equal(job.body.guild,'2');
   for(const author of briefingAccounts()){
     await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)')
-      .bind(day,author,JSON.stringify({...article,author})).run();
+      .bind(edition,author,JSON.stringify({...article,author})).run();
   }
   await env.DB.prepare("INSERT INTO news_subscriptions(guild_id,accounts,configured_at,event_id,enabled) VALUES('2','author',0,'100',0)").run();
   const deliveryJob={...job,attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
@@ -160,6 +160,35 @@ test('미설정 서버에도 발송하고 발송 대기 중에 끈 서버는 제
   await processBriefJob(deliveryJob,env);await processBriefJob(deliveryJob,env);
   assert.equal(messages.length,1);
   assert.equal(messages[0].channel_id,'3');
+});
+
+test('한국시간 오전·오후 8시 30분을 따로 발행하고 자정 경계와 재시도를 처리한다',async t=>{
+  const env=await staging(t),{messages}=discordFixture(t);
+  const queued=[];
+  env.PROBE_JOBS={async sendBatch(batch){queued.push(...batch);}};
+  await env.DB.prepare("INSERT INTO news_subscriptions(guild_id,channel_id,accounts,configured_at,event_id) VALUES('2','3','author',0,'100')").run();
+  const morning=end-12*3600000;
+  const clock=t.mock.method(Date,'now',()=>morning);
+  for(const slot of [morning,end]){
+    for(const offset of [-5,60]){
+      await scheduleBriefings(env,slot+offset*60000);
+      assert.equal(queued.length,0);
+    }
+    await scheduleBriefings(env,slot);
+    const {day:key}=queued.find(j=>j.body.kind==='brief-account').body;
+    assert.equal(key,new Date(slot).toISOString());
+    await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(key,'author',JSON.stringify({...article,time:slot})).run();
+    queued.length=0;
+    clock.mock.mockImplementation(()=>slot+35*60000);
+    await scheduleBriefings(env,Date.now());
+    const job=queued.find(j=>j.body.kind==='brief-send');
+    await processBriefJob({...job,ack(){},retry(){assert.fail('unexpected retry');}},env);
+    queued.length=0;
+    await scheduleBriefings(env,Date.now());
+    assert.equal(queued.length,0);
+  }
+  assert.equal(messages.length,2);
+  assert.ok(messages.every(m=>m.components[0].components[1].content==='-# 2026년 11월 24일 화요일'));
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
