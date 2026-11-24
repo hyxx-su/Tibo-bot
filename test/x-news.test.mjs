@@ -164,22 +164,25 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   await configureGuild(env,jobs.shift());assert.match((await invoke([])).data.content,/꺼져/);
 });
 
-test('일간 카드에 제목 간격·날짜·실제 건수·작성자 프로필 링크를 표시한다',()=>{
+test('일간 카드에 제목 간격·날짜·작성자 프로필 링크를 표시한다',()=>{
   const card=briefingPayload(day,[{...article,topic:'개발 도구'},article]);
   assert.equal(card.flags,32768);
   const parts=card.components[0].components;
   assert.equal(parts[0].content,'## 𝕏  Daily News');
-  assert.equal(parts[1].content,'-# 2026년 11월 24일 화요일 · 주요 소식 2건');
+  assert.equal(parts[1].content,'-# 2026년 11월 24일 화요일');
   assert.equal(parts.filter(p=>p.type===14).length,3);
   assert.deepEqual(parts[4],{type:1,components:[{type:2,style:5,label:'@author',url:'https://x.com/author'}]});
   assert.equal(parts.at(-1).content,'-# X News · AI & Tech Briefing');
 });
 
-test('일간 카드 응답 유실 시 날짜와 소유 웹후크로 기존 메시지 ID를 복구한다',async t=>{
-  const env=await staging(t),{messages,state}=discordFixture(t);
-  const args={...delivery,key:'brief:'+day,name:'X News',marker:'2026년 11월 24일 화요일',payload:briefingPayload(day,[article])};
-  state.fail='lost';
-  await assert.rejects(webhookDelivery(env,args));
-  const id=await webhookDelivery(env,args);
-  assert.equal(id,messages[0].id);assert.equal(state.posts,1);
-});
+for(const legacy of [false,true]){
+  test(`일간 카드 응답 유실 시 ${legacy?'건수가 포함된 이전 날짜 줄':'날짜만 표시한 줄'}로 기존 메시지를 복구한다`,async t=>{
+    const env=await staging(t),{messages,state}=discordFixture(t);
+    const args={...delivery,key:'brief:'+day,name:'X News',marker:'2026년 11월 24일 화요일',payload:briefingPayload(day,[article])};
+    if(legacy)args.payload.components[0].components[1].content+=' · 주요 소식 1건';
+    state.fail='lost';
+    await assert.rejects(webhookDelivery(env,args));
+    const id=await webhookDelivery(env,args);
+    assert.equal(id,messages[0].id);assert.equal(state.posts,1);
+  });
+}
