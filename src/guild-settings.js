@@ -75,7 +75,7 @@ export async function configureGuild(env,job) {
     if(!saved)return '이미 처리했거나 더 최근의 브리핑 설정이 있어요.';
     if(off)return 'X 브리핑을 껐어요.';
     const route=await briefingRoute(env.DB,job.guildId);
-    return 'Daily News: '+briefingStatus(route)+' · '+(route?.accounts??accounts.join(',')).split(',').map(a=>'@'+a).join(', ');
+    return 'Daily News: '+briefingStatus(route);
   }
   const types=type==='both'?['posts','resets']:[type];
   // 종류별 요청 순서를 비교한다. 한 종류의 새 요청이 다른 종류의 설정을 막지 않는다.
