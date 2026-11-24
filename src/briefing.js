@@ -21,6 +21,7 @@ export function briefingCandidates(posts,author,end) {
 export async function selectBrief(env,author,posts) {
   if(!posts.length)return null;
   const sources=posts.map(({id,text,context})=>({id,author,text:text.slice(0,3000),
+    ...(/everyone I know|people I know/i.test(text)?{scope:'제목과 요약에서 “아는” 또는 “지인”을 써서 작성자가 직접 아는 사람으로 한정한다.'}:{}),
     ...(context?.length?{context:context.slice(-2).map(({author,text,relation})=>({author,relation,text:text.slice(0,600)}))}:{})}));
   const model=env.RESET_ANALYSIS_MODEL??'gemini-3.1-flash-lite';
   if(!['gemini-3.1-flash-lite','gemini-3.5-flash-lite'].includes(model)||!env.GEMINI_API_KEY)throw new Error('Briefing model unavailable');
