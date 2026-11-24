@@ -136,7 +136,7 @@ test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준�
   await processBriefJob(job,env);assert.ok(job.retried);assert.equal(messages.length,0);
   clock.mock.mockImplementation(()=>end+31*60000);
   await processBriefJob(job,env);await processBriefJob(job,env);
-  assert.equal(messages.length,1);assert.match(messages[0].components[0].components[3].content,/-# \[@author\]\(https:\/\/x\.com\/author\)$/);
+  assert.equal(messages.length,1);assert.equal(messages[0].components[0].components[4].components[0].url,'https://x.com/author');
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
@@ -168,10 +168,10 @@ test('일간 카드에 제목 간격·날짜·실제 건수·작성자 프로필
   const card=briefingPayload(day,[{...article,topic:'개발 도구'},article]);
   assert.equal(card.flags,32768);
   const parts=card.components[0].components;
-  assert.equal(parts[0].content,'## 𝕏 Daily News');
+  assert.equal(parts[0].content,'## 𝕏  Daily News');
   assert.equal(parts[1].content,'-# 2026년 11월 24일 화요일 · 주요 소식 2건');
   assert.equal(parts.filter(p=>p.type===14).length,3);
-  assert.equal(parts[3].content.split('\n').at(-1),'-# [@author](https://x.com/author)');
+  assert.deepEqual(parts[4],{type:1,components:[{type:2,style:5,label:'@author',url:'https://x.com/author'}]});
   assert.equal(parts.at(-1).content,'-# X News · AI & Tech Briefing');
 });
 
