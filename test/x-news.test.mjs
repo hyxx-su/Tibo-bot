@@ -2,14 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {Miniflare,Log,LogLevel} from 'miniflare';
-import {briefingAccounts,briefingCandidates,briefingPayload,processBriefJob,scheduleBriefings,selectBrief} from '../src/briefing.js';
+import {briefingRoute,briefingAccounts,briefingCandidates,briefingPayload,processBriefJob,scheduleBriefings,selectBrief} from '../src/briefing.js';
 import {webhookDelivery,findNewsHook} from '../src/news-webhook.js';
 import {configureGuild} from '../src/guild-settings.js';
 
 const end=Date.UTC(2026,10,24,9),day='2026-11-24';
 const source={id:'123',author:'author',text:'Everyone I know wanted the tool back',date:new Date(end-3600000).toISOString()};
 const article={id:'123',author:'author',time:end-3600000,title:'도구 복귀 요청',summary:'도구가 다시 나오길 바란다고 전했다.'};
-const migration=await readFile(new URL('../migrations/0007_x_news.sql',import.meta.url),'utf8');
+const migrationFiles=['0003_guild_channels','0006_notification_channels','0007_x_news','0008_briefing_enabled'];
+const migration=(await Promise.all(migrationFiles.map(name=>readFile(new URL('../migrations/'+name+'.sql',import.meta.url),'utf8')))).join('\n');
 async function staging(t){
   const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response()}}',compatibilityDate:'2026-07-30',d1Databases:['DB'],log:new Log(LogLevel.ERROR)});
   t.after(()=>mf.dispose());
@@ -119,7 +120,7 @@ test('관리자 설정 순서와 권한을 검증하고 중지한 구독을 옛 
   assert.match(await configureGuild(env,job),/@author/);
   assert.match(await configureGuild(env,{...job,disable:true,interactionId:'103'}),/껐어요/);
   await configureGuild(env,{...job,interactionId:'102'});
-  assert.equal((await env.DB.prepare('SELECT channel_id FROM news_subscriptions').first()).channel_id,null);
+  assert.deepEqual(await env.DB.prepare('SELECT channel_id,enabled FROM news_subscriptions').first(),{channel_id:'3',enabled:0});
   state.owner='7';assert.match(await configureGuild(env,{...job,interactionId:'104'}),/서버 관리 권한/);
 });
 
@@ -127,7 +128,7 @@ test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준�
   const env=await staging(t),{messages}=discordFixture(t);
   const queued=[];
   env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
-  for(const guild of ['2','4'])await env.DB.prepare('INSERT INTO news_subscriptions VALUES(?,?,?,?,?)').bind(guild,'3','author,other',end-7200000,'100').run();
+  for(const guild of ['2','4'])await env.DB.prepare('INSERT INTO news_subscriptions(guild_id,channel_id,accounts,configured_at,event_id) VALUES(?,?,?,?,?)').bind(guild,'3','author,other',end-7200000,'100').run();
   await scheduleBriefings(env,end-60000);assert.equal(queued.length,0);
   await scheduleBriefings(env,end);assert.equal(queued.filter(j=>j.body.kind==='brief-account').length,2);
   await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(day,'author',JSON.stringify(article)).run();
@@ -139,6 +140,28 @@ test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준�
   assert.equal(messages.length,1);assert.equal(messages[0].components[0].components[3].content.split('\n').at(-1),'-# @author');
 });
 
+test('미설정 서버에도 발송하고 발송 대기 중에 끈 서버는 제외한다',async t=>{
+  const env=await staging(t),{messages}=discordFixture(t),queued=[];
+  env.PROBE_JOBS={async sendBatch(batch){queued.push(...batch);}};
+  t.mock.method(Date,'now',()=>end+60000);
+  await env.DB.prepare("INSERT INTO guild_settings(guild_id,channel_id) VALUES('2','3')").run();
+  await scheduleBriefings(env,end);
+  const job=queued.find(j=>j.body.kind==='brief-send');
+  assert.equal(job.body.guild,'2');
+  for(const author of briefingAccounts()){
+    await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)')
+      .bind(day,author,JSON.stringify({...article,author})).run();
+  }
+  await env.DB.prepare("INSERT INTO news_subscriptions(guild_id,accounts,configured_at,event_id,enabled) VALUES('2','author',0,'100',0)").run();
+  const deliveryJob={...job,attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
+  await processBriefJob(deliveryJob,env);
+  assert.equal(messages.length,0);
+  await env.DB.prepare("DELETE FROM news_subscriptions WHERE guild_id='2'").run();
+  await processBriefJob(deliveryJob,env);await processBriefJob(deliveryJob,env);
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].channel_id,'3');
+});
+
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
   const {handleDiscord}=await import('../src/discord.js');
   const env=await staging(t);discordFixture(t);
@@ -146,15 +169,28 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   const keys=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);
   env.DISCORD_PUBLIC_KEY=Buffer.from(await crypto.subtle.exportKey('raw',keys.publicKey)).toString('hex');
   let sequence=100;
-  async function invoke(options){
+  async function invoke(options,command='채널'){
     const raw=JSON.stringify({id:String(++sequence),token:'fixture',type:2,application_id:'1',guild_id:'2',
-      member:{user:{id:'9'},permissions:'32'},data:{name:'채널',options:[{name:'종류',value:'briefing'},...options]}});
+      member:{user:{id:'9'},permissions:'32'},data:{name:command,options:command==='채널'?[{name:'종류',value:'briefing'},...options]:options}});
     const ts=String(Math.floor(Date.now()/1000));
     const sig=Buffer.from(await crypto.subtle.sign('Ed25519',keys.privateKey,new TextEncoder().encode(ts+raw))).toString('hex');
     const req=new Request('https://staging.invalid/discord',{method:'POST',headers:{'X-Signature-Timestamp':ts,'X-Signature-Ed25519':sig},body:raw});
     return (await handleDiscord(req,env)).json();
   }
-  assert.match((await invoke([])).data.content,/꺼져/);
+  assert.match((await invoke([])).data.content,/켜짐.*채널 설정 대기/);
+  await env.DB.prepare('INSERT INTO guild_settings(guild_id,channel_id) VALUES(?,?)').bind('2','3').run();
+  assert.match((await invoke([])).data.content,/켜짐.*<#3>/);
+  const toggle=async name=>{
+    assert.equal((await invoke([{type:1,name}],'브리핑')).type,5);
+    await configureGuild(env,jobs.shift());
+  };
+  await toggle('끄기');
+  assert.equal((await briefingRoute(env.DB,'2')).enabled,0);
+  await toggle('켜기');
+  assert.equal((await briefingRoute(env.DB,'2')).enabled,1);
+  assert.equal((await env.DB.prepare('SELECT channel_id FROM news_subscriptions').first()).channel_id,null);
+  await env.DB.prepare("UPDATE guild_settings SET channel_id='4' WHERE guild_id='2'").run();
+  assert.equal((await briefingRoute(env.DB,'2')).channel_id,'4');
   assert.equal((await invoke([{name:'채널',value:'3'}])).type,5);
   await configureGuild(env,jobs.shift());
   assert.equal((await invoke([{name:'계정',value:'@author'}])).type,5);
@@ -162,6 +198,9 @@ test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태�
   const result=await invoke([]);assert.match(result.data.content,/@author/);assert.equal(result.data.flags,64);
   assert.equal((await invoke([{name:'끄기',value:true}])).type,5);
   await configureGuild(env,jobs.shift());assert.match((await invoke([])).data.content,/꺼져/);
+  await toggle('켜기');
+  const restored=await briefingRoute(env.DB,'2');
+  assert.deepEqual([restored.channel_id,restored.accounts,restored.enabled],['3','author',1]);
 });
 
 test('일간 카드에 제목 간격·날짜·작성자 아이디를 표시한다',()=>{
