@@ -78,8 +78,9 @@ export function briefingPayload(day,items) {
   for(const story of stories){
     if(!/^[a-z0-9_]{1,15}$/.test(story.author)||!/^\d{1,20}$/.test(story.id))throw new Error('Invalid briefing source');
     const url='https://x.com/'+story.author+'/status/'+story.id;
-    const byline='[`@'+story.author+'`](https://x.com/'+story.author+')';
-    sections.push(divider(),text('**['+discordPlainText(story.title)+']('+url+')**\n'+discordPlainText(story.summary)+'\n-# '+byline));
+    const profile={type:2,style:5,label:'@'+story.author,url:'https://x.com/'+story.author};
+    sections.push(divider(),text('**['+discordPlainText(story.title)+']('+url+')**\n'+discordPlainText(story.summary)),
+      {type:1,components:[profile]});
   }
   sections.push(divider(),text('-# X News · AI & Tech Briefing'));
   return {flags:32768,components:[{type:17,components:sections}]};
