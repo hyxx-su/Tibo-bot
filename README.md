@@ -88,15 +88,16 @@ X 알림의 새 형식은 일반 문자열로 저장합니다. 별도 사이트 
 
 [**Tibo를 내 서버에 추가하기**](https://discord.com/oauth2/authorize?client_id=1563748365655867523&permissions=8&integration_type=0&scope=bot%20applications.commands)
 
-신규 초대는 서버 설치와 관리자 권한(`8`)을 요청합니다. 신규 서버의 기본 채널에는 Tibo 게시글·리셋 확인 두 종류가 연결되고 X 브리핑은 관리자가 선택한 뒤 시작합니다.
+신규 초대는 서버 설치와 관리자 권한(`8`)을 요청합니다. 신규 서버에서는 Tibo 게시글과 리셋 확인 알림이 기본 채널로 연결됩니다. Daily News도 기본으로 켜져 있으며, 전용 채널을 지정하기 전까지 Tibo 게시글 채널을 따릅니다.
 
 ### X 브리핑과 발신 프로필
 
-- `/채널 종류:X 브리핑 채널:#뉴스 계정:@poteto,@elonmusk,@theo`로 구독합니다. 계정 목록을 생략하고 처음 구독하면 @poteto, @elonmusk, @theo, @bcherny, @OfficialLoganK 다섯 계정을 사용합니다. 기존 구독은 계정 목록만 바꿀 수 있습니다. 쉼표나 공백으로 공개 계정 1~8개를 지정합니다.
+- `/채널 종류:X 브리핑 채널:#뉴스 계정:@poteto,@elonmusk,@theo`로 전용 채널과 수집 계정을 지정합니다. 계정 목록을 생략하고 처음 구독하면 @poteto, @elonmusk, @theo, @bcherny, @OfficialLoganK 다섯 계정을 사용합니다. 기존 구독은 계정 목록만 바꿀 수 있습니다. 쉼표나 공백으로 공개 계정 1~8개를 지정합니다.
+- `/브리핑 끄기`로 이 서버의 Daily News를 중지하고 `/브리핑 켜기`로 이전 채널과 계정 설정을 복원합니다. 전용 채널이 없으면 Tibo 게시글 채널 변경을 따라가며, Tibo 채널도 없으면 채널 설정을 기다립니다.
 - `/채널 종류:X 브리핑`은 현재 설정을 보여 줍니다. `끄기:True`로 브리핑을 중지합니다. 기존 게시글·리셋 채널 설정은 별도로 유지됩니다.
 - 매일 한국시간 18시에 계정별 최근 타임라인의 24시간 범위에서 기술·AI 소식을 한 건씩 선별하고, 구독 이후 게시된 소식 중 최근 세 건까지 카드 한 장으로 보냅니다. 적합한 글이 없으면 발송을 생략합니다. 미러 장애가 지속되면 18시 5분부터 준비된 계정만 반영합니다.
 - Tibo 게시글에는 기존 Tibo 이미지의 웹후크, 브리핑에는 X News 웹후크를 사용합니다. 기존 서버에서 웹후크 관리 권한이 없으면 Tibo 게시글은 기존 봇 발송 경로를 사용합니다. 웹후크 메시지 수정은 원래 웹후크로 처리하고 응답 유실 시 최근 메시지 100개에서 대조합니다. 확인되지 않은 발송은 재게시하지 않습니다.
-- 운영 전환 순서는 해당 환경의 D1에 `0007_x_news.sql` 적용, `TIBO_AVATAR_DATA`와 `X_NEWS_AVATAR_DATA`를 PNG 또는 JPEG 데이터 URI로 Worker 시크릿에 저장, `X_NEWS_ENABLED=true` 적용, 명령 등록입니다. 기본 봇 이름과 사진은 Tibo입니다. X News 이름과 로고는 Daily News 웹후크에만 사용합니다. `node scripts/brand-profile.mjs`로 기본 프로필을 조회하고, 운영 전환 때 `--apply-install`로 서버 설치 권한을 적용합니다.
+- 운영 전환 순서는 해당 환경의 D1에 `0007_x_news.sql`과 `0008_briefing_enabled.sql`을 순서대로 적용, `TIBO_AVATAR_DATA`와 `X_NEWS_AVATAR_DATA`를 PNG 또는 JPEG 데이터 URI로 Worker 시크릿에 저장, `X_NEWS_ENABLED=true` 적용, 명령 등록입니다. 기본 봇 이름과 사진은 Tibo입니다. X News 이름과 로고는 Daily News 웹후크에만 사용합니다. `node scripts/brand-profile.mjs`로 기본 프로필을 조회하고, 운영 전환 때 `--apply-install`로 서버 설치 권한을 적용합니다.
 
 ## 서버 입장과 알림 채널 설정
 
