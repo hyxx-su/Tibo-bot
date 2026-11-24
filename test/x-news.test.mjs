@@ -1,0 +1,165 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {Miniflare,Log,LogLevel} from 'miniflare';
+import {briefingAccounts,briefingCandidates,briefingPayload,processBriefJob,scheduleBriefings,selectBrief} from '../src/briefing.js';
+import {webhookDelivery,findNewsHook} from '../src/news-webhook.js';
+import {configureGuild} from '../src/guild-settings.js';
+
+const end=Date.UTC(2026,10,24,9),day='2026-11-24';
+const source={id:'123',author:'author',text:'Everyone I know wanted the tool back',date:new Date(end-3600000).toISOString()};
+const article={id:'123',author:'author',time:end-3600000,title:'도구 복귀 요청',summary:'도구가 다시 나오길 바란다고 전했다.'};
+const migration=await readFile(new URL('../migrations/0007_x_news.sql',import.meta.url),'utf8');
+async function staging(t){
+  const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response()}}',compatibilityDate:'2026-07-30',d1Databases:['DB'],log:new Log(LogLevel.ERROR)});
+  t.after(()=>mf.dispose());
+  const DB=await mf.getD1Database('DB');
+  await DB.batch(migration.split(';').filter(s=>s.trim()).map(s=>DB.prepare(s.trim())));
+  return {DB,X_NEWS_ENABLED:'true',TIBO_AVATAR_DATA:'data:image/png;base64,AA==',X_NEWS_AVATAR_DATA:'data:image/png;base64,AA==',DISCORD_APPLICATION_ID:'1',DISCORD_BOT_TOKEN:'fixture',X_NEWS_TEST_GUILD_ID:'2',X_NEWS_TEST_CHANNEL_ID:'3'};
+}
+
+function discordFixture(t){
+  let next=50;
+  const hooks=[],messages=[];
+  const state={fail:null,deny:false,owner:'9',posts:0,creates:0};
+  t.mock.method(globalThis,'fetch',async(url,init={})=>{
+    const path=new URL(url).pathname.replace('/api/v10','');
+    const method=init.method??'GET';
+    if(path==='/guilds/2')return Response.json({id:'2',owner_id:state.owner});
+    if(path==='/guilds/2/roles')return Response.json([{id:'2',permissions:'19456'}]);
+    if(path==='/guilds/2/members/9'||path==='/guilds/2/members/1')return Response.json({user:{id:path.split('/').at(-1)},roles:[]});
+    if(path==='/channels/3')return Response.json({id:'3',guild_id:'2',type:0});
+    if(path==='/channels/3/webhooks'){
+      if(state.deny)return Response.json({}, {status:403});
+      if(method==='POST'){
+        state.creates++;
+        hooks.push({id:String(next++),user:{id:'1'},name:JSON.parse(init.body).name,type:1,guild_id:'2',channel_id:'3',token:'fixture'});
+        return Response.json(hooks.at(-1));
+      }
+      return Response.json(hooks);
+    }
+    if(path==='/channels/3/messages')return Response.json(messages);
+    const id=path.split('/')[2],hook=hooks.find(h=>h.id===id);
+    if(!hook)return Response.json({}, {status:404});
+    if(method==='GET')return Response.json(hook);
+    const body=JSON.parse(init.body);
+    assert.deepEqual(body.allowed_mentions,{parse:[]});
+    if(method==='PATCH'){
+      const previous=messages.find(m=>m.id===path.split('/').at(-1));
+      Object.assign(previous,body);return Response.json(previous);
+    }
+    state.posts++;
+    if(state.fail===429){state.fail=null;return Response.json({retry_after:2},{status:429,headers:{'Retry-After':'2'}});}
+    const sent={id:String(next++),channel_id:'3',webhook_id:id,...body};messages.push(sent);
+    if(state.fail==='lost'){state.fail=null;throw new Error('Lost response');}
+    return Response.json(sent);
+  });
+  return {hooks,messages,state};
+}
+const delivery={guild:'2',channel:'3',key:'qa:123',name:'Tibo',marker:'https://x.com/thsottiaux/status/123',payload:{content:'https://x.com/thsottiaux/status/123'}};
+
+test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초과를 거절한다',()=>{
+  assert.deepEqual(briefingAccounts(),['poteto','elonmusk','theo']);
+  assert.deepEqual(briefingAccounts('@ONE, one @two'),['one','two']);
+  for(const bad of ['','x.com/path','thsottiaux',Array.from({length:9},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
+});
+
+test('24시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 링크를 만든다',()=>{
+  const posts=[source,{...source,author:'other'},{...source,id:'../'},{...source,date:new Date(end+1).toISOString()},{...source,date:new Date(end-86400000).toISOString()}];
+  assert.deepEqual(briefingCandidates(posts,'author',end),[source]);
+  assert.match(briefingPayload(day,[article]).embeds[0].fields[0].value,/https:\/\/x.com\/author\/status\/123/);
+});
+
+test('타인 글 ID·근거 없는 인용·제목에서 넓어진 주장 범위를 거부한다',async t=>{
+  const result={id:'123',title:'내가 아는 사람들의 도구 복귀 요청',summary:'내가 아는 사람들이 도구의 복귀를 원한다고 했다.',evidence:source.text};
+  t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]}));
+  const env={GEMINI_API_KEY:'fixture'};
+  assert.equal((await selectBrief(env,'author',[source])).id,'123');
+  for(const change of [{id:'789'},{evidence:'unseen text'},{title:'모두가 원한 복귀'}]){
+    const previous={...result};Object.assign(result,change);
+    await assert.rejects(selectBrief(env,'author',[source]));Object.assign(result,previous);
+  }
+});
+
+test('웹후크는 동시 생성과 재전달에도 하나이며 타인의 동명 웹후크를 사용하지 않는다',async t=>{
+  const env=await staging(t),{hooks,state}=discordFixture(t);
+  hooks.push({id:'40',type:1,user:{id:'7'},guild_id:'2',channel_id:'3',name:'Tibo',token:'fixture'});
+  await Promise.allSettled([findNewsHook(env,'2','3','Tibo'),findNewsHook(env,'2','3','Tibo')]);
+  assert.equal(state.creates,1);
+  const id=await webhookDelivery(env,delivery);
+  assert.equal(await webhookDelivery(env,delivery),id);
+  assert.equal(state.posts,1);
+  await assert.rejects(webhookDelivery(env,{...delivery,channel:'4'}),/staging/);
+});
+
+test('응답 유실은 기존 메시지를 찾아 복구하며 웹후크가 삭제된 과거 메시지를 재게시하지 않는다',async t=>{
+  const env=await staging(t),{hooks,messages,state}=discordFixture(t);
+  state.fail='lost';await assert.rejects(webhookDelivery(env,delivery));
+  const original=await webhookDelivery(env,delivery);assert.equal(original,messages[0].id);
+  assert.equal(await webhookDelivery(env,{...delivery,editId:original,payload:{content:'정정'}}),original);
+  hooks.length=0;
+  await assert.rejects(webhookDelivery(env,{...delivery,editId:original}));
+  await webhookDelivery(env,{...delivery,key:'new',marker:'new',payload:{content:'new'}});
+  assert.equal(state.creates,2);assert.equal(state.posts,2);
+});
+
+test('429의 대기 시간 이후 재발송하고 권한 부족 시 구독을 저장하지 않는다',async t=>{
+  const env=await staging(t),{messages,state}=discordFixture(t);
+  state.fail=429;await assert.rejects(webhookDelivery(env,delivery),e=>e.retryAfter===2);
+  await webhookDelivery(env,delivery);assert.equal(messages.length,1);
+  state.deny=true;
+  const result=await configureGuild(env,{guildId:'2',channelId:'3',userId:'9',interactionId:'101',notificationType:'briefing'});
+  assert.match(result,/웹후크 관리/);
+  assert.equal(await env.DB.prepare('SELECT * FROM news_subscriptions').first(),null);
+});
+
+test('관리자 설정 순서와 권한을 검증하고 중지한 구독을 옛 요청으로 되살리지 않는다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t);
+  const job={guildId:'2',channelId:'3',userId:'9',interactionId:'101',notificationType:'briefing',accounts:'@author'};
+  assert.match(await configureGuild(env,job),/@author/);
+  assert.match(await configureGuild(env,{...job,disable:true,interactionId:'103'}),/껐어요/);
+  await configureGuild(env,{...job,interactionId:'102'});
+  assert.equal((await env.DB.prepare('SELECT channel_id FROM news_subscriptions').first()).channel_id,null);
+  state.owner='7';assert.match(await configureGuild(env,{...job,interactionId:'104'}),/서버 관리 권한/);
+});
+
+test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준비된 구독은 한 번 발송한다',async t=>{
+  const env=await staging(t),{messages}=discordFixture(t);
+  const queued=[];
+  env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
+  for(const guild of ['2','4'])await env.DB.prepare('INSERT INTO news_subscriptions VALUES(?,?,?,?,?)').bind(guild,'3','author,other',end-7200000,'100').run();
+  await scheduleBriefings(env,end-60000);assert.equal(queued.length,0);
+  await scheduleBriefings(env,end);assert.equal(queued.filter(j=>j.body.kind==='brief-account').length,2);
+  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(day,'author',JSON.stringify(article)).run();
+  const job={body:{kind:'brief-send',day,guild:'2'},attempts:1,ack(){},retry(){this.retried=true;}};
+  const clock=t.mock.method(Date,'now',()=>end+60000);
+  await processBriefJob(job,env);assert.ok(job.retried);assert.equal(messages.length,0);
+  clock.mock.mockImplementation(()=>end+31*60000);
+  await processBriefJob(job,env);await processBriefJob(job,env);
+  assert.equal(messages.length,1);assert.equal(messages[0].embeds[0].fields[0].name,'@author');
+});
+
+test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
+  const {handleDiscord}=await import('../src/discord.js');
+  const env=await staging(t);discordFixture(t);
+  const jobs=[];env.PROBE_JOBS={async send(job){jobs.push(job);}};
+  const keys=await crypto.subtle.generateKey('Ed25519',true,['sign','verify']);
+  env.DISCORD_PUBLIC_KEY=Buffer.from(await crypto.subtle.exportKey('raw',keys.publicKey)).toString('hex');
+  let sequence=100;
+  async function invoke(options){
+    const raw=JSON.stringify({id:String(++sequence),token:'fixture',type:2,application_id:'1',guild_id:'2',
+      member:{user:{id:'9'},permissions:'32'},data:{name:'채널',options:[{name:'종류',value:'briefing'},...options]}});
+    const ts=String(Math.floor(Date.now()/1000));
+    const sig=Buffer.from(await crypto.subtle.sign('Ed25519',keys.privateKey,new TextEncoder().encode(ts+raw))).toString('hex');
+    const req=new Request('https://staging.invalid/discord',{method:'POST',headers:{'X-Signature-Timestamp':ts,'X-Signature-Ed25519':sig},body:raw});
+    return (await handleDiscord(req,env)).json();
+  }
+  assert.match((await invoke([])).data.content,/꺼져/);
+  assert.equal((await invoke([{name:'채널',value:'3'}])).type,5);
+  await configureGuild(env,jobs.shift());
+  assert.equal((await invoke([{name:'계정',value:'@author'}])).type,5);
+  await configureGuild(env,jobs.shift());
+  const result=await invoke([]);assert.match(result.data.content,/@author/);assert.equal(result.data.flags,64);
+  assert.equal((await invoke([{name:'끄기',value:true}])).type,5);
+  await configureGuild(env,jobs.shift());assert.match((await invoke([])).data.content,/꺼져/);
+});
