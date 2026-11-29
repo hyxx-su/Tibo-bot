@@ -20,7 +20,7 @@ const mf=new Miniflare({
   d1Databases:['DB'],queueProducers:{PROBE_JOBS:'watch-fixture'},queueConsumers:{'watch-fixture':{maxBatchSize:1,maxBatchTimeout:0,maxRetries:2,retryDelay:0}},
   outboundService:async request=>{
     const url=new URL(request.url);
-    if(url.hostname==='x.noodl3.net'){
+    if(['nitter.mie.foundation','nitter.tiekoetter.is'].includes(url.hostname)){
       calls.push({kind:'source',cursor:url.searchParams.get('cursor')});
       if(sourceStatus!==200)return new Response('source unavailable',{status:sourceStatus});
       return new Response(html(url.searchParams.has('cursor')?nextPage:posts,!url.searchParams.has('cursor')&&nextPage));

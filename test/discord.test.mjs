@@ -17,7 +17,7 @@ const mf=new Miniflare({
   durableObjects:{COMMAND_GUARD:{className:'DiscordCommandGuard',useSQLite:true}},d1Databases:['DB'],queueProducers:{PROBE_JOBS:'discord-fixture'},queueConsumers:{'discord-fixture':{maxBatchSize:1,maxBatchTimeout:0,maxRetries:2,retryDelay:0}},
   outboundService:async request=>{
     const url=new URL(request.url);
-    if(url.hostname==='x.noodl3.net'){calls.push({kind:'source'});return new Response(pages.first);}
+    if(['nitter.mie.foundation','nitter.tiekoetter.is'].includes(url.hostname)){calls.push({kind:'source'});return new Response(pages.first);}
     if(url.hostname==='generativelanguage.googleapis.com'){
       const body=await request.json();calls.push({kind:'gemini',hasKey:request.headers.get('x-goog-api-key')==='synthetic-test-key',input:JSON.parse(body.contents[0].parts[0].text)});
       return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({category:'unrelated',summary_ko:'합성 테스트 데이터에 관한 요약입니다.'})}]}}],usageMetadata:{totalTokenCount:100}});

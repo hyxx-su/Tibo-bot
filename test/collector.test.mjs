@@ -9,14 +9,21 @@ const implementation=inputImplementation+(await readFile(new URL('../src/collect
 let scenario='normal';
 let customHtml='';
 let outboundCalls=0;
+const urls=[];
 const mf=new Miniflare({
   modules:true,compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),
   script:implementation+`\nexport default {async fetch(request){try{
     const url=new URL(request.url);
     if(url.searchParams.get('mode')==='parse')return Response.json(await parseTimeline(await fetch('https://fixture.test/')));
+    if(url.searchParams.get('mode')==='page')return Response.json(await collectTimelinePage(undefined,'page+2',url.searchParams.get('author')));
     return Response.json(await collectLatestPost(url.searchParams.get('base')??undefined));
   }catch(error){return Response.json({error:error.message},{status:503});}}};`,
-  outboundService:async()=>{
+  outboundService:async(request)=>{
+    const url=new URL(request.url);urls.push(url);
+    if(scenario.startsWith('fallback-')&&url.hostname==='nitter.mie.foundation'){
+      if(scenario==='fallback-empty')return new Response('<html>maintenance</html>');
+      return new Response(null,{status:421});
+    }
     outboundCalls++;
     if(scenario==='custom')return new Response(customHtml);
     if(scenario==='oversized')return new Response('x'.repeat(2*1024*1024+1));
@@ -48,6 +55,18 @@ try{
   });
   await test('완전한 첫 게시글 표본을 반환한다',async()=>{
     const row=await(await mf.dispatchFetch('http://test/')).json();assert.equal(row.id,latestId);assert.equal(row.text,'합성 게시글 20');
+  });
+  for(const failure of ['421','empty'])await test('기본 경로 '+failure+' 응답은 같은 계정·커서로 예비 경로에서 복구한다',async()=>{
+    scenario='fallback-'+failure;urls.length=0;
+    const response=await mf.dispatchFetch('http://test/?mode=page&author=thsottiaux');
+    assert.equal((await response.json()).posts[0].id,latestId);
+    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation','nitter.tiekoetter.is']);
+    assert.ok(urls.every(u=>u.pathname==='/thsottiaux/with_replies'&&u.searchParams.get('cursor')==='page+2'));
+  });
+  await test('구 설정도 새 기본 경로를 한 번만 조회한다',async()=>{
+    scenario='normal';urls.length=0;
+    assert.equal((await mf.dispatchFetch('http://test/?base=https://x.noodl3.net')).status,200);
+    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation']);
   });
   for(const status of ['403','429'])await test(`수집원의 HTTP ${status}를 성공으로 처리하지 않는다`,async()=>{
     scenario=status;const response=await mf.dispatchFetch('http://test/');assert.equal(response.status,503);assert.match((await response.json()).error,new RegExp(status));

@@ -21,7 +21,7 @@ const env={DB:measuredDB,WATCH_ENABLED:'true',SITE_RESETS_ENABLED:'true',DISCORD
 const original=globalThis.fetch;
 globalThis.fetch=async url=>{
   if(String(url).startsWith('https://codex-resets.com/')){siteCalls++;return sourceStatus===200?Response.json({meta:{api_version:'v1',generated_at:new Date().toISOString()},pagination:{has_more:false},data:feed}):new Response('',{status:sourceStatus});}
-  if(String(url).startsWith('https://x.noodl3.net/')){mirrorCalls++;return new Response('',{status:503});}
+  if(['nitter.mie.foundation','nitter.tiekoetter.is'].includes(new URL(url).hostname)){mirrorCalls++;return new Response('',{status:503});}
   throw new Error('Unexpected outbound request');
 };
 async function poll(){await db.prepare('UPDATE site_reset_state SET next_poll_at=0').run();return pollSiteResets(env);}
@@ -79,7 +79,7 @@ try{
     jobs.length=0;await db.prepare('UPDATE site_reset_state SET next_poll_at=0').run();
     const beforeSite=siteCalls,beforeMirror=mirrorCalls;
     await worker.scheduled({scheduledTime:Date.now()},env);
-    assert.equal(siteCalls,beforeSite+1);assert.equal(mirrorCalls,beforeMirror+1);assert.equal(jobs.length,0);
+    assert.equal(siteCalls,beforeSite+1);assert.equal(mirrorCalls,beforeMirror+2);assert.equal(jobs.length,0);
     assert.equal((await db.prepare('SELECT last_error FROM site_reset_state').first()).last_error,null);
   });
   await test('Cron 직접 실행에서도 저장된 게시글 분석 작업은 Queue로 복구한다',async()=>{
