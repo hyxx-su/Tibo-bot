@@ -71,14 +71,14 @@ export async function parseTimeline(response) {
   return (await parseTimelinePage(response)).posts;
 }
 
-export async function collectTimelinePage(baseUrl='https://x.noodl3.net',cursor=null,author=tibo) {
-  if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
+const timelineSources=['https://nitter.mie.foundation','https://nitter.tiekoetter.is'];
+
+async function readTimelineSource(baseUrl,cursor,author) {
   const url=new URL(`/${author}/with_replies`,baseUrl);
-  if(url.protocol!=='https:'||url.hostname!=='x.noodl3.net'||url.username||url.password||url.port)throw new Error('The source must use HTTPS');
   if(cursor)url.searchParams.set('cursor',cursor);
   const response=await fetch(url,{
     redirect:'manual',headers:{'User-Agent':'TiboBot/0.1 (+https://github.com/hyxx-su/Tibo-bot)'},
-    signal:AbortSignal.timeout(20000),
+    signal:AbortSignal.timeout(9000),
   });
   if(!response.ok){await response.body?.cancel();throw new Error('Post source unavailable: '+response.status);}
   const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)),author);
@@ -86,7 +86,21 @@ export async function collectTimelinePage(baseUrl='https://x.noodl3.net',cursor=
   return page;
 }
 
-export async function collectLatestPost(baseUrl='https://x.noodl3.net') {
+export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo) {
+  if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
+  // 구 배포 설정으로 실행 중인 작업도 동일한 신규 경로를 사용한다.
+  const preferred=baseUrl==='https://x.noodl3.net'?timelineSources[0]:baseUrl.replace(/\/$/,'');
+  if(!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
+  try{
+    return await readTimelineSource(preferred,cursor,author);
+  }catch{
+    const fallback=timelineSources.find(source=>source!==preferred);
+    console.warn(JSON.stringify({event:'timeline-source-fallback',from:preferred,to:fallback}));
+    return readTimelineSource(fallback,cursor,author);
+  }
+}
+
+export async function collectLatestPost(baseUrl) {
   const {posts:[post]}=await collectTimelinePage(baseUrl);
   return post;
 }
