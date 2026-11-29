@@ -2,7 +2,7 @@ export async function acquirePoll(db,now,token) {
   return db.prepare('UPDATE watch_state SET poll_lease_until=?,poll_token=? WHERE id=1 AND poll_lease_until<=? RETURNING *').bind(now+90000,token,now).first();
 }
 
-export async function recordPage(db,posts,now) {
+export async function recordPage(db,posts,now,advanceWatermark=true) {
   const state=await db.prepare('SELECT * FROM watch_state WHERE id=1').first();
   if(!state)throw new Error('Watch migration missing');
   const ordered=[...posts].sort((a,b)=>BigInt(a.id)<BigInt(b.id)?-1:1);
@@ -25,7 +25,7 @@ export async function recordPage(db,posts,now) {
       added=results.reduce((sum,result)=>sum+result.meta.changes,0);
     }
   }
-  if(BigInt(newest)>BigInt(state.high_water_id))await db.prepare('UPDATE watch_state SET high_water_id=? WHERE id=1 AND high_water_id=?').bind(newest,state.high_water_id).run();
+  if(advanceWatermark&&BigInt(newest)>BigInt(state.high_water_id))await db.prepare('UPDATE watch_state SET high_water_id=? WHERE id=1 AND high_water_id=?').bind(newest,state.high_water_id).run();
   return {baseline:false,added,cutoff:state.high_water_id};
 }
 

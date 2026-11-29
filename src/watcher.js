@@ -14,32 +14,56 @@ async function dispatchPending(env) {
   if(jobs.length)await env.PROBE_JOBS.sendBatch(jobs);
 }
 
-async function poll(env,job) {
+async function poll(env) {
   const token=crypto.randomUUID();
-  if(!job.cursor&&!await acquirePoll(env.DB,Date.now(),token))return;
+  if(!await acquirePoll(env.DB,Date.now(),token))return;
   try{
-    // 수집원이 실패하는 동안에도 이미 저장한 발송·분석 작업은 재개한다.
     await seedLegacyGuild(env);
     await dispatchPending(env);
     const setupJobs=await pendingSetupJobs(env.DB,Date.now());
     if(setupJobs.length)await env.PROBE_JOBS.sendBatch(setupJobs);
-    const page=await collectTimelinePage(env.NITTER_BASE_URL,job.cursor);
-    const result=await recordPage(env.DB,page.posts,Date.now());
-    const cutoff=job.cutoff??result.cutoff;
-    const hasGap=!result.baseline&&page.nextCursor&&BigInt(page.posts.at(-1).id)>BigInt(cutoff);
-    if(hasGap&&(job.page??1)<3)await env.PROBE_JOBS.send({kind:'watch-poll',cursor:page.nextCursor,cutoff,page:(job.page??1)+1});
-    if(hasGap&&(job.page??1)>=3)log({event:'watch-page-limit',coverage:'partial'});
+    let pending=await env.DB.prepare('SELECT cursor,newest FROM tibo_page_recovery WHERE id=1').first();
+    // 기준점은 마지막 페이지까지 저장한 뒤 이동한다. 중간에 중단되면 동일 페이지를 다시 읽어도 글 ID로 중복 제거된다.
+    for(let step=0;step<2;step++){
+      let page;
+      try{page=await collectTimelinePage(env.NITTER_BASE_URL,pending?.cursor);}
+      catch(error){
+        if(pending && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message)){
+          await env.DB.prepare('DELETE FROM tibo_page_recovery WHERE cursor=? AND EXISTS(SELECT 1 FROM watch_state WHERE id=1 AND poll_token=?)').bind(pending.cursor,token).run();
+        }
+        throw error;
+      }
+      const result=await recordPage(env.DB,page.posts,Date.now(),false);
+      const newest=page.posts.reduce((max,p)=>BigInt(p.id)>BigInt(max)?p.id:max,pending?.newest??result.cutoff);
+      const tail=page.posts.filter(p=>!p.pinned).at(-1);
+      const more=!result.baseline&&page.nextCursor&&(!tail||BigInt(tail.id)>BigInt(result.cutoff));
+      if(more && page.nextCursor===pending?.cursor){
+        await env.DB.prepare('DELETE FROM tibo_page_recovery WHERE cursor=? AND EXISTS(SELECT 1 FROM watch_state WHERE id=1 AND poll_token=?)').bind(pending.cursor,token).run();
+        throw new Error('Timeline cursor did not advance');
+      }
+      // 임대가 만료된 앞선 Worker가 다음 Worker의 진행 위치를 덮어쓰지 못하게 한다.
+      const owns='EXISTS(SELECT 1 FROM watch_state WHERE id=1 AND poll_token=?)';
+      if(more){
+        await env.DB.prepare('INSERT INTO tibo_page_recovery SELECT 1,?,? WHERE '+owns+
+          ' ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor,newest=excluded.newest').bind(page.nextCursor,newest,token).run();
+        pending={cursor:page.nextCursor,newest};
+      }else{
+        await env.DB.batch([
+          env.DB.prepare('DELETE FROM tibo_page_recovery WHERE '+owns).bind(token),
+          env.DB.prepare('UPDATE watch_state SET high_water_id=?,last_success=?,last_error=NULL WHERE id=1 AND poll_token=?').bind(newest,Date.now(),token),
+        ]);
+      }
+      log({event:'watch-poll',baseline:result.baseline,added:result.added,more:Boolean(more)});
+      if(!more)break;
+    }
     await dispatchPending(env);
-    await env.DB.prepare('UPDATE watch_state SET last_success=?,last_error=NULL WHERE id=1').bind(Date.now()).run();
-    log({event:'watch-poll',baseline:result.baseline,added:result.added,page:job.page??1});
   }catch{
-    await env.DB.prepare('UPDATE watch_state SET last_error=? WHERE id=1').bind('poll_failed').run();
+    await env.DB.prepare('UPDATE watch_state SET last_error=? WHERE id=1 AND poll_token=?').bind('poll_failed',token).run();
     throw new Error('Watch poll failed');
   }finally{
-    if(!job.cursor)await env.DB.prepare('UPDATE watch_state SET poll_lease_until=0,poll_token=NULL WHERE id=1 AND poll_token=?').bind(token).run();
+    await env.DB.prepare('UPDATE watch_state SET poll_lease_until=0,poll_token=NULL WHERE id=1 AND poll_token=?').bind(token).run();
   }
 }
-
 
 async function processPostStage(env,job) {
   const token=crypto.randomUUID();

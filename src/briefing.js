@@ -102,61 +102,145 @@ export function briefingStatus(row){
   return row?.channel_id?'켜짐 · <#'+row.channel_id+'>':'켜짐 · Tibo 게시글 채널 설정 대기';
 }
 
-export async function scheduleBriefings(env,now) {
-  if(env.X_NEWS_ENABLED!=='true')return;
-  const date=new Date(now);
-  const end=latestEdition(date.getTime());
-  if(now-end>=recoveryMs || date.getUTCMinutes()%5!==0)return;
-  const day=new Date(end).toISOString();
-  const {results}=await env.DB.prepare(`SELECT guild_id,accounts FROM (${briefingRoutes}) s
-    WHERE enabled=1 AND channel_id IS NOT NULL AND configured_at<=? AND NOT EXISTS(
-      SELECT 1 FROM news_receipts r WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
-    .bind(defaultAccounts,end,'brief:'+day).all();
-  const accounts=new Set(results.flatMap(row=>row.accounts.split(',')));
-  const ready=accounts.size?(await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all()).results:[];
-  for(const edition of ready)accounts.delete(edition.author);
+async function scheduleEdition(env,day,now) {
+  const end=Date.parse(day);
+  const {results:routes}=await env.DB.prepare(`SELECT s.guild_id,s.accounts FROM (${briefingRoutes}) s
+    LEFT JOIN briefing_delivery_state d ON d.day=? AND d.channel_id=s.channel_id
+    WHERE s.enabled=1 AND s.channel_id IS NOT NULL AND s.configured_at<=? AND COALESCE(d.complete,0)=0
+    AND (d.day IS NOT NULL OR NOT EXISTS(SELECT 1 FROM news_receipts r
+      WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL))`)
+    .bind(defaultAccounts,day,end,'brief:'+day).all();
+  if(!routes.length){
+    await env.DB.batch(['briefing_backlog','briefing_delivery_state','briefing_source_pages','news_source_leases']
+      .map(table=>env.DB.prepare('DELETE FROM '+table+' WHERE day=?').bind(day)));
+    return;
+  }
+  const accounts=new Set(routes.flatMap(row=>row.accounts.split(',')));
+  const {results:ready}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
+  for(const row of ready)accounts.delete(row.author);
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
-  jobs.push(...results.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:30})));
+  jobs.push(...routes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:30})));
   for(let i=0;i<jobs.length;i+=100)await env.PROBE_JOBS.sendBatch(jobs.slice(i,i+100));
-  if(now-end<60000)await env.DB.batch(['news_editions','news_source_leases'].map(table=>
-    env.DB.prepare(`DELETE FROM ${table} WHERE day < date(?,'-7 days')`).bind(day)));
+  await env.DB.prepare('UPDATE briefing_backlog SET next_attempt=? WHERE day=?')
+    .bind(now+(now-end<recoveryMs?5:15)*60000,day).run();
+}
+
+export async function scheduleBriefings(env,now) {
+  if(env.X_NEWS_ENABLED!=='true'||new Date(now).getUTCMinutes()%5!==0)return;
+  const current=latestEdition(now);
+  const clock=await env.DB.prepare('SELECT scheduled_through FROM briefing_clock WHERE id=1').first();
+  let through=clock?.scheduled_through??(now-current<recoveryMs?current-editionIntervalMs:current);
+  if(!clock)await env.DB.prepare('INSERT OR IGNORE INTO briefing_clock VALUES(1,?)').bind(through).run();
+  const slots=[];
+  while(through+editionIntervalMs<=current && slots.length<4){
+    through+=editionIntervalMs;
+    slots.push(env.DB.prepare('INSERT OR IGNORE INTO briefing_backlog(day) VALUES(?)').bind(new Date(through).toISOString()));
+  }
+  if(slots.length){
+    await env.DB.batch([...slots,env.DB.prepare('UPDATE briefing_clock SET scheduled_through=MAX(scheduled_through,?) WHERE id=1').bind(through),
+      env.DB.prepare("DELETE FROM news_editions WHERE day < date(?,'-7 days') AND day NOT IN (SELECT day FROM briefing_backlog)").bind(new Date(now).toISOString())]);
+  }
+  const {results:due}=await env.DB.prepare('SELECT day FROM briefing_backlog WHERE next_attempt<=? ORDER BY next_attempt,day LIMIT 3').bind(now).all();
+  for(const {day} of due)await scheduleEdition(env,day,now);
+}
+
+async function collectEdition(env,day,author,end) {
+  if(await env.DB.prepare('SELECT 1 FROM news_editions WHERE day=? AND author=?').bind(day,author).first())return;
+  const lease=Date.now()+120000;
+  const claimed=await env.DB.prepare(`INSERT INTO news_source_leases VALUES(?,?,?)
+    ON CONFLICT(day,author) DO UPDATE SET lease_until=excluded.lease_until
+    WHERE lease_until<=? RETURNING author`).bind(day,author,lease,Date.now()).first();
+  if(!claimed)return;
+  const previous=await env.DB.prepare('SELECT cursor,candidates FROM briefing_source_pages WHERE day=? AND author=?').bind(day,author).first();
+  let cursor=previous?.cursor,posts=JSON.parse(previous?.candidates??'[]');
+  const owns='EXISTS(SELECT 1 FROM news_source_leases WHERE day=? AND author=? AND lease_until=?)';
+  const args=[day,author,lease];
+  // 페이지마다 상위 12개 후보와 다음 커서를 함께 보관한다. AI 장애 시에는 확보한 후보로 분석만 재시도한다.
+  if(!previous||cursor){
+    for(let i=0;i<2;i++){
+      let page;
+      try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author);}
+      catch(error){
+        if(cursor && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message))
+          await env.DB.prepare('DELETE FROM briefing_source_pages WHERE day=? AND author=? AND '+owns).bind(day,author,...args).run();
+        throw error;
+      }
+      const merged=new Map([...posts,...page.posts].map(post=>[post.id,post]));
+      posts=briefingCandidates([...merged.values()],author,end).map(({id,author,date,text,context})=>({id,author,date,text:text.slice(0,3000),
+        ...(context?.length?{context:context.slice(-2).map(c=>({author:c.author,relation:c.relation,text:c.text.slice(0,600)}))}:{})}));
+      const tail=page.posts.filter(p=>!p.pinned).at(-1);
+      const tailTime=tail?publishedTimestamp(tail):null;
+      const finished=!page.nextCursor||posts.length===12||(tailTime!==null&&tailTime<=end-editionIntervalMs);
+      if(!finished&&page.nextCursor===cursor){
+        await env.DB.prepare('DELETE FROM briefing_source_pages WHERE day=? AND author=? AND '+owns).bind(day,author,...args).run();
+        throw new Error('Timeline cursor did not advance');
+      }
+      cursor=finished?null:page.nextCursor;
+      const saved=await env.DB.prepare('INSERT INTO briefing_source_pages SELECT ?,?,?,? WHERE '+owns+
+        ' ON CONFLICT(day,author) DO UPDATE SET cursor=excluded.cursor,candidates=excluded.candidates')
+        .bind(day,author,cursor,JSON.stringify(posts),...args).run();
+      if(!saved.meta.changes)return;
+      if(!cursor)break;
+    }
+  }
+  if(cursor)return;
+  const summary=await selectBrief(env,author,posts);
+  await env.DB.prepare('INSERT OR IGNORE INTO news_editions SELECT ?,?,? WHERE '+owns).bind(day,author,JSON.stringify(summary),...args).run();
+}
+
+async function sendEdition(env,guild,day,end) {
+  const row=await briefingRoute(env.DB,guild);
+  if(!row?.enabled||!row.channel_id||row.configured_at>end)return;
+  const accounts=row.accounts.split(',');
+  const {results}=await env.DB.prepare('SELECT result FROM news_editions WHERE day=? AND author IN ('+accounts.map(()=>'?').join(',')+')').bind(day,...accounts).all();
+  const complete=results.length===accounts.length;
+  if(!complete&&Date.now()-end<sourceGraceMs)throw new Error('Waiting for source');
+  const items=results.map(r=>JSON.parse(r.result)).filter(item=>item&&item.time>=row.configured_at)
+    .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
+  if(!complete&&!items.length)return;
+  const channel=row.channel_id,key='brief:'+day,signature=items.map(item=>item.id).join(',');
+  const lease=Date.now()+120000;
+  const state=await env.DB.prepare(`INSERT INTO briefing_delivery_state(day,channel_id,lease_until) VALUES(?,?,?)
+    ON CONFLICT(day,channel_id) DO UPDATE SET lease_until=excluded.lease_until
+    WHERE complete=0 AND lease_until<=? RETURNING signature`).bind(day,channel,lease,Date.now()).first();
+  if(!state)return;
+  try{
+    if(items.length&&state.signature!==signature){
+      const localDay=new Date(end+9*3600000).toISOString().slice(0,10);
+      const payload=briefingPayload(localDay,items);
+      // 날짜 줄의 비표시 Discord 컴포넌트 ID로 오전·오후 회차와 늦은 재전송을 구별한다.
+      const editionId=Math.floor(end/editionIntervalMs)+100000;
+      const dateline=payload.components[0].components[1];
+      dateline.id=editionId;
+      if(Date.now()-end>=recoveryMs)dateline.content+=' · '+new Date(end+9*3600000).toISOString().slice(11,16)+' KST · 지연 발송';
+      const stillEnabled=async()=>{
+        const current=await briefingRoute(env.DB,guild);
+        return current?.enabled===1&&current.channel_id===channel&&current.event_id===row.event_id&&current.configured_at===row.configured_at;
+      };
+      const receipt=await env.DB.prepare('SELECT message_id FROM news_receipts WHERE channel_id=? AND delivery_key=?').bind(channel,key).first();
+      const options={guild,channel,key,name:'X News',payload,editionId,marker:dateFormat.format(new Date(end)),stillEnabled};
+      if(receipt&&!receipt.message_id){
+        // 이전 POST 응답이 유실됐을 때 먼저 당시 메시지 ID를 확정한 뒤 최신 기사로 수정한다.
+        const id=await webhookDelivery(env,options);
+        if(!id||!await webhookDelivery(env,{...options,editId:id}))return;
+      }else if(!await webhookDelivery(env,{...options,editId:receipt?.message_id}))return;
+    }
+    await env.DB.prepare('UPDATE briefing_delivery_state SET signature=?,complete=? WHERE day=? AND channel_id=? AND lease_until=?')
+      .bind(signature,Number(complete),day,channel,lease).run();
+  }finally{
+    await env.DB.prepare('UPDATE briefing_delivery_state SET lease_until=0 WHERE day=? AND channel_id=? AND lease_until=?').bind(day,channel,lease).run();
+  }
 }
 
 export async function processBriefJob(message,env) {
   const {kind,author,guild,day}=message.body??{};
   if(!['brief-account','brief-send'].includes(kind))return false;
   const end=Date.parse(day);
-  if(env.X_NEWS_ENABLED!=='true'||end!==latestEdition(end)||Date.now()<end||Date.now()-end>=recoveryMs){message.ack();return true;}
+  if(env.X_NEWS_ENABLED!=='true'||end!==latestEdition(end)||Date.now()<end){message.ack();return true;}
   try{
-    if(kind==='brief-account'){
-      if(!await env.DB.prepare('SELECT 1 FROM news_editions WHERE day=? AND author=?').bind(day,author).first()){
-        const claimed=await env.DB.prepare(`INSERT INTO news_source_leases VALUES(?,?,?)
-          ON CONFLICT(day,author) DO UPDATE SET lease_until=excluded.lease_until
-          WHERE lease_until<=? RETURNING author`).bind(day,author,Date.now()+120000,Date.now()).first();
-        if(!claimed){message.ack();return true;}
-        const {posts}=await collectTimelinePage(env.NITTER_BASE_URL,null,author);
-        const summary=await selectBrief(env,author,briefingCandidates(posts,author,end));
-        await env.DB.prepare('INSERT OR IGNORE INTO news_editions VALUES(?,?,?)').bind(day,author,JSON.stringify(summary)).run();
-      }
-    }else{
-      const row=await briefingRoute(env.DB,guild);
-      if(row?.enabled && row.channel_id && row.configured_at<=end){
-        const accounts=row.accounts.split(',');
-        const {results}=await env.DB.prepare('SELECT result FROM news_editions WHERE day=? AND author IN ('+accounts.map(()=>'?').join(',')+')').bind(day,...accounts).all();
-        if(results.length<accounts.length && Date.now()-end<sourceGraceMs)throw new Error('Waiting for source');
-        const items=results.map(r=>JSON.parse(r.result)).filter(item=>item && item.time>=row.configured_at)
-          .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
-        if(items.length){
-          const localDay=new Date(end+9*3600000).toISOString().slice(0,10);
-          const payload=briefingPayload(localDay,items);
-          await webhookDelivery(env,{guild,channel:row.channel_id,name:'X News',key:'brief:'+day,
-            payload,marker:dateFormat.format(new Date(end)),stillEnabled:async()=>{
-              const current=await briefingRoute(env.DB,guild);
-              return current?.enabled===1 && current.channel_id===row.channel_id && current.event_id===row.event_id && current.configured_at===row.configured_at;
-            }});
-        }
-      }
-    }
+    if(!await env.DB.prepare('SELECT 1 FROM briefing_backlog WHERE day=?').bind(day).first()){message.ack();return true;}
+    if(kind==='brief-account')await collectEdition(env,day,author,end);
+    else await sendEdition(env,guild,day,end);
     message.ack();
   }catch(error){
     const mirrorStatus=/^Post source unavailable: (\d{3})$/.exec(error.message);

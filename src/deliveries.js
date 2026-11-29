@@ -1,18 +1,28 @@
+import {publishedTimestamp} from './reset-time.js';
 import {webhookDelivery} from './news-webhook.js';
 import {notificationPayload} from './notification-payload.js';
 import {sendNotification} from './notifications.js';
 import {seedLegacyGuild,recordChannelDeletion} from './guild-settings.js';
 
+function eligibleAt(post) {
+  // 미러 표시는 분 단위이므로 실제 X ID에서 게시 시각을 밀리초까지 복원한다.
+  const time=post.published_at && /^\d{17,20}$/.test(post.id??'')
+    ? Number(BigInt(post.id)>>22n)+1288834974657
+    : post.published_at?publishedTimestamp({date:post.published_at}):null;
+  return Math.min(post.discovered_at,time??post.discovered_at);
+}
+
 export async function queueDeliveries(env,post,content,kind) {
   await seedLegacyGuild(env);
   const channel=kind==='site-reset'?'reset_channel_id':'channel_id';
   const activated=kind==='site-reset'?'reset_activated_at':'activated_at';
+  const subscribedBy=kind==='site-reset'?post.discovered_at:eligibleAt(post);
   // 각 서버의 목적지를 저장하므로 다른 서버의 실패·재시도가 성공한 서버를 재발송하지 않는다.
   await env.DB.prepare(`INSERT OR IGNORE INTO post_deliveries (post_id,guild_id,kind,channel_id,content,message_id)
     SELECT ?,guild_id,?,${channel},?,CASE WHEN guild_id=? THEN ? ELSE NULL END FROM guild_settings
     WHERE active=1 AND ${channel} IS NOT NULL AND ${activated}<=?
       ${kind==='reset'?"AND NOT EXISTS(SELECT 1 FROM post_deliveries d WHERE d.post_id=? AND d.guild_id=guild_settings.guild_id AND d.kind='link')":''}`)
-    .bind(post.id,kind,content,env.DISCORD_TEST_GUILD_ID??'',post.message_id,post.discovered_at,...(kind==='reset'?[post.id]:[])).run();
+    .bind(post.id,kind,content,env.DISCORD_TEST_GUILD_ID??'',post.message_id,subscribedBy,...(kind==='reset'?[post.id]:[])).run();
 }
 
 export async function queuePostNotification(env,post,content,kind) {
@@ -42,8 +52,12 @@ async function sendDelivery(env,row) {
       const payload=notificationPayload(row.content);
       if(row.message_id)payload.embeds??=[];
       try{
-        return await webhookDelivery(env,{guild:row.guild_id,channel:row.channel_id,name:'Tibo',key,
-          editId:row.message_id,payload,marker:'https://x.com/thsottiaux/status/'+row.post_id});
+        const marker='https://x.com/thsottiaux/status/'+row.post_id;
+        const options={guild:row.guild_id,channel:row.channel_id,name:'Tibo',key,payload,marker};
+        const id=await webhookDelivery(env,{...options,editId:row.message_id});
+        // 응답을 잃은 사이 링크에 요약이 추가되었을 수 있으므로 회수한 메시지에 최종 내용을 반영한다.
+        if(receipt&&!row.message_id&&row.content!==marker)return webhookDelivery(env,{...options,editId:id});
+        return id;
       }catch(error){
         // 웹후크 관리 권한이 없던 기존 서버도 원래 게시글 경로를 계속 사용한다.
         if(receipt || error.status!==403)throw error;
@@ -70,8 +84,8 @@ export async function processDeliveryJob(message,env) {
     const settings=await env.DB.prepare('SELECT active,channel_id,reset_channel_id,activated_at,reset_activated_at FROM guild_settings WHERE guild_id=?').bind(row.guild_id).first();
     const destination=row.kind==='site-reset'?settings?.reset_channel_id:settings?.channel_id;
     const activated=row.kind==='site-reset'?settings?.reset_activated_at:settings?.activated_at;
-    const source=row.kind==='site-correction'?null:row.kind==='site-reset'?await env.DB.prepare('SELECT discovered_at FROM site_reset_events WHERE event_key=?').bind(row.post_id).first():await env.DB.prepare('SELECT discovered_at FROM watched_posts WHERE id=?').bind(row.post_id).first();
-    if((row.kind!=='site-correction'&&(!settings?.active||destination!==row.channel_id||(source&&source.discovered_at<activated)))||(row.kind==='site-correction'&&!row.message_id)){
+    const source=row.kind==='site-correction'?null:row.kind==='site-reset'?await env.DB.prepare('SELECT discovered_at FROM site_reset_events WHERE event_key=?').bind(row.post_id).first():await env.DB.prepare('SELECT id,discovered_at,published_at FROM watched_posts WHERE id=?').bind(row.post_id).first();
+    if((row.kind!=='site-correction'&&(!settings?.active||destination!==row.channel_id||(source&&eligibleAt(source)<activated)))||(row.kind==='site-correction'&&!row.message_id)){
       await env.DB.prepare("UPDATE post_deliveries SET phase='cancelled',lease_until=0,claim_token=NULL WHERE post_id=? AND guild_id=? AND kind=? AND claim_token=?").bind(row.post_id,row.guild_id,row.kind,token).run();
     }else{
       const started=Date.now();
@@ -94,8 +108,11 @@ export async function processDeliveryJob(message,env) {
     }
     if(row){
       const attempts=row.attempts+1;const delay=Math.max(error.retryAfter??0,[60,120,300,900,3600,3600][Math.min(attempts-1,5)])*1000;
+      const terminal=error.permanent||error.code==='webhook_400'||
+        (row.message_id&&(error.code==='webhook_404'||error.status===404))||
+        (!['link','reset'].includes(row.kind)&&attempts>=6);
       await env.DB.prepare('UPDATE post_deliveries SET phase=?,attempts=?,next_attempt=?,lease_until=0,claim_token=NULL,last_error=? WHERE post_id=? AND guild_id=? AND kind=? AND claim_token=?')
-        .bind(error.permanent||attempts>=6?'failed':'pending',attempts,Date.now()+delay,error.code??'delivery_failed',row.post_id,row.guild_id,row.kind,token).run();
+        .bind(terminal?'failed':'pending',attempts,Date.now()+delay,error.code??'delivery_failed',row.post_id,row.guild_id,row.kind,token).run();
     }
     message.ack();console.log(JSON.stringify({service:'tibo-bot',event:'delivery-retry',code:error.code??'delivery_failed'}));
   }

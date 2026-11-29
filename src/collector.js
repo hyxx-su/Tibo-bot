@@ -39,6 +39,7 @@ export async function parseTimelinePage(response,author=tibo) {
       if(current&&['src','poster','data-url'].some(name=>el.getAttribute(name)?.trim()))current.hasMedia=true;
     }})
     .on('.timeline-item > .tweet-body > .attachments video source[src]',{element(el){if(current&&el.getAttribute('src')?.trim())current.hasMedia=true;}})
+    .on('.timeline-item .pinned',{element(){if(current)current.pinned=true;}})
     .on('.timeline-item .retweet-header',{element(){if(current)current.repost=true;}})
     .on('.show-more a',{element(el){
       const href=el.getAttribute('href');

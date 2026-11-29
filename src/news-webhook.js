@@ -34,12 +34,50 @@ export async function findNewsHook(env,guild,channel,name) {
   return made;
 }
 
-export async function webhookDelivery(env,{guild,channel,key,name,payload,editId,marker,stillEnabled}) {
+// Discord는 웹후크 POST에 nonce를 보장하지 않는다. 전송 예약 시각부터 이력을 확인한 뒤에만 재전송한다.
+async function reconcileReceipt(env,channel,key,receipt,marker,editionId) {
+  const db=env.DB;
+  const since=receipt.created_at-5000;
+  const scan=await db.prepare('SELECT after_id FROM webhook_history_scan WHERE channel_id=? AND delivery_key=? AND started_at=?')
+    .bind(channel,key,receipt.created_at).first();
+  let after=scan?.after_id??(BigInt(Math.max(0,since-1420070400000))<<22n).toString();
+  const clear=db.prepare('DELETE FROM webhook_history_scan WHERE channel_id=? AND delivery_key=? AND started_at=?').bind(channel,key,receipt.created_at);
+  for(let page=0;page<3;page++){
+    const history=await discordApi(env,'/channels/'+channel+'/messages?limit=100&after='+after);
+    const match=history.find(m=>m.webhook_id===receipt.hook_id && (!m.timestamp||Date.parse(m.timestamp)>=since) &&
+      (m.content?.split('\n').includes(marker)||m.embeds?.some(e=>e.footer?.text===marker)||
+       m.components?.some(card=>card.type===17&&card.components?.some(part=>part.type===10&&
+         (editionId?part.id===editionId:part.content==='-# '+marker||part.content.startsWith('-# '+marker+' · 주요 소식 '))))));
+    if(match){
+      await db.batch([db.prepare('UPDATE news_receipts SET message_id=? WHERE channel_id=? AND delivery_key=? AND created_at=? AND message_id IS NULL')
+        .bind(match.id,channel,key,receipt.created_at),clear]);
+      return match.id;
+    }
+    // 요청 시간 제한보다 긴 유예를 두어 진행 중인 POST와 겹치지 않게 한다.
+    if(Date.now()-receipt.created_at<120000)throw new Error('Unconfirmed webhook delivery');
+    if(history.length<100||history.some(m=>Date.parse(m.timestamp)>receipt.created_at+120000)){
+      const [released]=await db.batch([db.prepare('DELETE FROM news_receipts WHERE channel_id=? AND delivery_key=? AND created_at=? AND message_id IS NULL')
+        .bind(channel,key,receipt.created_at),clear]);
+      if(!released.meta.changes)throw new Error('Concurrent webhook send');
+      return null;
+    }
+    after=history.reduce((max,m)=>BigInt(m.id)>BigInt(max)?m.id:max,after);
+  }
+  await db.prepare('INSERT OR REPLACE INTO webhook_history_scan VALUES(?,?,?,?)').bind(channel,key,receipt.created_at,after).run();
+  throw new Error('Webhook history pending');
+}
+
+export async function webhookDelivery(env,{guild,channel,key,name,payload,editId,marker,stillEnabled,editionId}) {
   assertTestDestination(env,guild,channel);
   const db=env.DB;
   const read=()=>db.prepare('SELECT * FROM news_receipts WHERE channel_id=? AND delivery_key=?').bind(channel,key).first();
   let receipt=await read();
   if(receipt?.message_id && !editId)return receipt.message_id;
+  if(receipt&&!editId){
+    const recovered=await reconcileReceipt(env,channel,key,receipt,marker,editionId);
+    if(recovered)return recovered;
+    receipt=null;
+  }
   const hook=receipt?await discordApi(env,'/webhooks/'+receipt.hook_id):await findNewsHook(env,guild,channel,name);
   if(editId && (!validId(editId)||receipt?.message_id!==editId))throw new Error('Webhook message mismatch');
   if(!belongs(hook,env,guild,channel,name))throw new Error('Unexpected webhook destination');
@@ -49,17 +87,6 @@ export async function webhookDelivery(env,{guild,channel,key,name,payload,editId
     receipt=await db.prepare('INSERT OR IGNORE INTO news_receipts VALUES(?,?,?,?,NULL) RETURNING *')
       .bind(channel,key,hook.id,Date.now()).first();
     if(!receipt)throw new Error('Concurrent webhook send');
-  }else if(!editId){
-    // Discord 웹후크에는 nonce 보장이 없다. 응답 유실 시 소유 웹후크와 원문 표식이 모두 맞는 메시지만 복구한다.
-    const history=await discordApi(env,'/channels/'+channel+'/messages?limit=100');
-    const match=history.find(m=>m.webhook_id===hook.id &&
-      (!m.timestamp || Date.parse(m.timestamp)>=receipt.created_at-5000) &&
-      (m.content?.split('\n').includes(marker) || m.embeds?.some(e=>e.footer?.text===marker) ||
-       m.components?.some(card=>card.type===17 && card.components?.some(part=>part.type===10 &&
-         (part.content==='-# '+marker || part.content.startsWith('-# '+marker+' · 주요 소식 '))))));
-    if(!match)throw new Error('Unconfirmed webhook delivery');
-    await db.prepare('UPDATE news_receipts SET message_id=? WHERE channel_id=? AND delivery_key=?').bind(match.id,channel,key).run();
-    return match.id;
   }
   const path='/webhooks/'+hook.id+'/'+encodeURIComponent(hook.token)+(editId?'/messages/'+editId:'?wait=true');
   const components=payload.flags===32768;
