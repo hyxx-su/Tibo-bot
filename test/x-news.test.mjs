@@ -10,13 +10,14 @@ const end=Date.UTC(2026,10,24,11,30),day='2026-11-24',edition=new Date(end).toIS
 const source={id:'123',author:'author',text:'Everyone I know wanted the tool back',date:new Date(end-3600000).toISOString()};
 const article={id:'123',author:'author',time:end-3600000,title:'도구 복귀 요청',summary:'도구가 다시 나오길 바란다고 전했다.'};
 const briefingChannelReply='이제 <#3>에서 Daily News 알림을 보내드릴게요!\n채널을 바꾸려면 /브리핑 채널을, 알림을 끄려면 /브리핑 끄기를 사용해 주세요.';
-const migrationFiles=['0003_guild_channels','0006_notification_channels','0007_x_news','0008_briefing_enabled'];
+const migrationFiles=['0003_guild_channels','0006_notification_channels','0007_x_news','0008_briefing_enabled','0009_outage_recovery'];
 const migration=(await Promise.all(migrationFiles.map(name=>readFile(new URL('../migrations/'+name+'.sql',import.meta.url),'utf8')))).join('\n');
 async function staging(t){
   const mf=new Miniflare({modules:true,script:'export default {fetch(){return new Response()}}',compatibilityDate:'2026-07-30',d1Databases:['DB'],log:new Log(LogLevel.ERROR)});
   t.after(()=>mf.dispose());
   const DB=await mf.getD1Database('DB');
   await DB.batch(migration.split(';').filter(s=>s.trim()).map(s=>DB.prepare(s.trim())));
+  await DB.prepare('DELETE FROM briefing_clock').run();
   return {DB,X_NEWS_ENABLED:'true',TIBO_AVATAR_DATA:'data:image/png;base64,AA==',X_NEWS_AVATAR_DATA:'data:image/png;base64,AA==',DISCORD_APPLICATION_ID:'1',DISCORD_BOT_TOKEN:'fixture',X_NEWS_TEST_GUILD_ID:'2',X_NEWS_TEST_CHANNEL_ID:'3'};
 }
 
@@ -202,7 +203,7 @@ test('한국시간 오전·오후 8시 30분을 따로 발행하고 자정 경�
   const morning=end-12*3600000;
   const clock=t.mock.method(Date,'now',()=>morning);
   for(const slot of [morning,end]){
-    for(const offset of [-5,60]){
+    for(const offset of [-5]){
       await scheduleBriefings(env,slot+offset*60000);
       assert.equal(queued.length,0);
     }
@@ -300,3 +301,45 @@ for(const legacy of [false,true]){
     assert.equal(id,messages[0].id);assert.equal(state.posts,1);
   });
 }
+
+test('Cron 중단 뒤 빠진 회차를 보존하고 완료한 채널과 수신 중지 채널을 건너뛴다',async t=>{
+  const env=await staging(t),queued=[];
+  env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
+  const past=end-36*3600000;
+  await env.DB.prepare('INSERT INTO briefing_clock VALUES(1,?)').bind(past).run();
+  for(const [guild,channel,enabled] of [['2','3',1],['4','5',1],['6','7',0]]){
+    await env.DB.prepare('INSERT INTO news_subscriptions VALUES(?,?,?,?,?,?)').bind(guild,channel,'author',0,'1',enabled).run();
+  }
+  await env.DB.prepare('INSERT INTO news_receipts VALUES(?,?,?,?,?)').bind('5','brief:'+edition,'9',end,'90').run();
+  await scheduleBriefings(env,end+2*3600000);
+  assert.equal((await env.DB.prepare('SELECT COUNT(*) AS n FROM briefing_backlog').first()).n,3);
+  const sends=queued.map(j=>j.body).filter(j=>j.kind==='brief-send');
+  assert.equal(sends.length,5);assert.ok(sends.every(j=>j.guild!=='6'));
+  assert.ok(!sends.some(j=>j.guild==='4'&&j.day===edition));
+  queued.length=0;await scheduleBriefings(env,end+2*3600000+60000);assert.equal(queued.length,0);
+});
+
+test('임시 브리핑의 누락 기사는 기존 웹후크 메시지에 한 번만 보완한다',async t=>{
+  const env=await staging(t),{state,messages}=discordFixture(t);env.PROBE_JOBS={async sendBatch(){}};
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author,other',0,'1',1)").run();
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'author',JSON.stringify(article)).run();
+  t.mock.method(Date,'now',()=>end+2*86400000);
+  const job={body:{kind:'brief-send',guild:'2',day:edition},ack(){},retry(){assert.fail('unexpected retry')}};
+  await processBriefJob(job,env);
+  const id=messages[0].id;
+  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'other',JSON.stringify({...article,id:'124',author:'other'})).run();
+  await processBriefJob(job,env);await processBriefJob(job,env);
+  assert.equal(state.posts,1);assert.equal(messages[0].id,id);
+  const content=JSON.stringify(messages[0].components);
+  assert.match(content,/author\/status\/123/);assert.match(content,/other\/status\/124/);assert.match(content,/지연 발송/);
+  assert.equal((await env.DB.prepare('SELECT complete FROM briefing_delivery_state').first()).complete,1);
+});
+
+test('POST 직전 재시작한 빈 예약은 이력에 발송이 없음을 확인한 뒤 다시 보낸다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t);
+  const hook=await findNewsHook(env,delivery.guild,delivery.channel,delivery.name);
+  await env.DB.prepare('INSERT INTO news_receipts VALUES(?,?,?,?,NULL)').bind(delivery.channel,delivery.key,hook.id,Date.now()-180000).run();
+  const id=await webhookDelivery(env,delivery);
+  assert.equal(await webhookDelivery(env,delivery),id);assert.equal(state.posts,1);
+});

@@ -6,6 +6,7 @@ import {scheduleWatch} from '../src/watcher.js';
 
 let posts=[{id:'100',text:'기존 합성 게시글'}];
 let nextPage=null;
+let recoveryPages=null;
 let sourceStatus=200;
 let discordStatus=200;
 let aiStatus=200;
@@ -22,6 +23,11 @@ const mf=new Miniflare({
     const url=new URL(request.url);
     if(['nitter.mie.foundation','nitter.tiekoetter.is'].includes(url.hostname)){
       calls.push({kind:'source',cursor:url.searchParams.get('cursor')});
+      if(recoveryPages){
+        const key=url.searchParams.get('cursor')??'first',item=recoveryPages.get(key);
+        if(!item)return new Response(null,{status:503});
+        return new Response(html([{id:item.id,text:'복구용 합성 글'}],Boolean(item.next)).replace('cursor=fixture-next','cursor='+item.next));
+      }
       if(sourceStatus!==200)return new Response('source unavailable',{status:sourceStatus});
       return new Response(html(url.searchParams.has('cursor')?nextPage:posts,!url.searchParams.has('cursor')&&nextPage));
     }
@@ -50,6 +56,7 @@ await db.batch(schema.split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>d
 await db.prepare(await readFile(new URL('../migrations/0002_thread_context.sql',import.meta.url),'utf8')).run();
 await db.batch((await readFile(new URL('../migrations/0003_guild_channels.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
 await db.batch((await readFile(new URL('../migrations/0006_notification_channels.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
+await db.batch((await readFile(new URL('../migrations/0009_outage_recovery.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
 async function waitFor(fn){const end=Date.now()+10000;while(Date.now()<end){if(await fn())return;await new Promise(resolve=>setTimeout(resolve,30));}throw new Error('Watch fixture timed out');}
 const row=id=>db.prepare('SELECT * FROM watched_posts WHERE id=?').bind(id).first();
 const settled=async id=>(await row(id))?.phase==='done'&&!(await db.prepare("SELECT 1 FROM post_deliveries WHERE post_id=? AND phase='pending'").bind(id).first());
@@ -165,5 +172,19 @@ try{
     const analysis=JSON.parse((await row('120')).analysis_json);assert.equal(analysis.reset_type,'banked');assert.equal(analysis.status,'completed');
     const sent=calls.filter(c=>c.kind==='discord'&&c.body.nonce==='r120');assert.equal(sent.length,1);assert.match(sent[0].body.content,/저장형 리셋 지급 완료 안내/);assert.equal(sent[0].body.embeds,undefined);
     await queue.send({kind:'watch-post',postId:'120',phase:'reset'});await poll();await waitPoll();assert.equal(calls.filter(c=>c.kind==='discord'&&c.body.nonce==='r120').length,1);
+  });
+  await test('네 페이지 이상 밀린 뒤 두 미러가 실패해도 다음 Cron이 저장된 페이지에서 재개한다',async()=>{
+    const original=(await db.prepare('SELECT high_water_id FROM watch_state').first()).high_water_id;
+    threadMode=false;recoveryPages=new Map([['first',{id:'305',next:'b'}],['b',{id:'304',next:'c'}]]);
+    await poll();await waitFor(async()=>(await db.prepare('SELECT cursor FROM tibo_page_recovery').first())?.cursor==='c');await waitPoll();
+    assert.equal((await db.prepare('SELECT high_water_id FROM watch_state').first()).high_water_id,original);
+    await poll();await waitFor(async()=>(await db.prepare('SELECT last_error FROM watch_state').first()).last_error==='poll_failed');await waitPoll();
+    recoveryPages.set('c',{id:'303',next:'d'});recoveryPages.set('d',{id:'302',next:'e'});recoveryPages.set('e',{id:'301'});
+    await poll();await waitFor(async()=>(await db.prepare('SELECT cursor FROM tibo_page_recovery').first())?.cursor==='e');await waitPoll();
+    await poll();await waitFor(async()=>(await db.prepare('SELECT high_water_id FROM watch_state').first()).high_water_id==='305');await waitPoll();
+    assert.equal(await db.prepare('SELECT * FROM tibo_page_recovery').first(),null);
+    for(const id of ['301','302','303','304','305']){
+      await waitFor(async()=>await settled(id));assert.equal(calls.filter(c=>c.kind==='discord'&&c.body.nonce==='l'+id&&c.status===200).length,1);
+    }
   });
 }finally{await mf.dispose();}
