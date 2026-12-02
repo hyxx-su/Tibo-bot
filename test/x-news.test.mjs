@@ -24,7 +24,7 @@ async function staging(t){
 function discordFixture(t){
   let next=50;
   const hooks=[],messages=[];
-  const state={fail:null,deny:false,owner:'9',posts:0,creates:0};
+  const state={fail:null,deny:false,owner:'9',posts:0,patches:0,creates:0};
   t.mock.method(globalThis,'fetch',async(url,init={})=>{
     const path=new URL(url).pathname.replace('/api/v10','');
     const method=init.method??'GET';
@@ -56,6 +56,7 @@ function discordFixture(t){
     const body=JSON.parse(init.body);
     assert.deepEqual(body.allowed_mentions,{parse:[]});
     if(method==='PATCH'){
+      state.patches++;
       const previous=messages.find(m=>m.id===path.split('/').at(-1));
       Object.assign(previous,body);return Response.json(previous);
     }
@@ -70,9 +71,26 @@ function discordFixture(t){
 const delivery={guild:'2',channel:'3',key:'qa:123',name:'Tibo',marker:'https://x.com/thsottiaux/status/123',payload:{content:'https://x.com/thsottiaux/status/123'}};
 
 test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초과를 거절한다',()=>{
-  assert.deepEqual(briefingAccounts(),['poteto','elonmusk','theo','bcherny','officiallogank']);
+  assert.deepEqual(briefingAccounts(),['poteto','elonmusk','theo','bcherny','officiallogank','sama']);
   assert.deepEqual(briefingAccounts('@ONE, one @two'),['one','two']);
   for(const bad of ['','x.com/path','thsottiaux',Array.from({length:9},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
+});
+
+test('기본 계정 변경을 적용할 때 과거 회차와 사용자가 저장한 계정 목록을 보존한다',async t=>{
+  const env=await staging(t);
+  const cutoff=Date.parse('2026-12-02T09:00:00+09:00');
+  const previous='poteto,elonmusk,theo,bcherny,officiallogank';
+  const updated=previous+',sama';
+  await env.DB.prepare("INSERT INTO guild_settings(guild_id,channel_id) VALUES('1','3')").run();
+  for(const [guild,accounts,when] of [['2',previous,cutoff-1000],['4','custom,another',cutoff-1000],['5',previous,cutoff+1000]]){
+    await env.DB.prepare("INSERT INTO news_subscriptions VALUES(?,'3',?,?,'1',1)").bind(guild,accounts,when).run();
+  }
+  for(const guild of ['1','2']){
+    assert.equal((await briefingRoute(env.DB,guild,cutoff-1)).accounts,previous);
+    assert.equal((await briefingRoute(env.DB,guild,cutoff)).accounts,updated);
+  }
+  assert.equal((await briefingRoute(env.DB,'4',cutoff+2000)).accounts,'custom,another');
+  assert.equal((await briefingRoute(env.DB,'5',cutoff+2000)).accounts,previous);
 });
 
 test('12시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 링크를 만든다',()=>{
@@ -157,20 +175,40 @@ test('전용 채널을 지정하면 계정 없는 확인 카드를 보내고 같
   assert.match(await configureGuild(env,{...job,interactionId:'105'}),/저장됐지만/);
 });
 
-test('계정 수집은 서버 간 공유하고 한 계정 장애 중에도 준비된 구독은 한 번 발송한다',async t=>{
-  const env=await staging(t),{messages}=discordFixture(t);
+test('공유 수집 작업에서 첫 기사가 준비되면 즉시 발송하고 이후 기사는 같은 카드를 한 번만 수정한다',async t=>{
+  const env=await staging(t),{messages,state}=discordFixture(t);
   const queued=[];
   env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
   for(const guild of ['2','4'])await env.DB.prepare('INSERT INTO news_subscriptions(guild_id,channel_id,accounts,configured_at,event_id) VALUES(?,?,?,?,?)').bind(guild,'3','author,other',end-7200000,'100').run();
   await scheduleBriefings(env,end-60000);assert.equal(queued.length,0);
   await scheduleBriefings(env,end);assert.equal(queued.filter(j=>j.body.kind==='brief-account').length,2);
-  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'author',JSON.stringify(article)).run();
-  const job={body:{kind:'brief-send',day:edition,guild:'2'},attempts:1,ack(){},retry(){this.retried=true;}};
-  const clock=t.mock.method(Date,'now',()=>end+60000);
-  await processBriefJob(job,env);assert.ok(job.retried);assert.equal(messages.length,0);
-  clock.mock.mockImplementation(()=>end+31*60000);
+  const collect=queued.find(j=>j.body.author==='author');
+  queued.length=0;
+  const clock=t.mock.method(Date,'now',()=>end+10000);
+  // 확보한 입력으로 실제 계정 분석·저장 경로를 실행한다. 두 번째 계정의 응답은 늦게 도착한다.
+  const post={...source,text:'A new tool is ready.'};
+  await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,'author',JSON.stringify([post])).run();
+  env.GEMINI_API_KEY='fixture';
+  const discord=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    if(new URL(url).hostname!=='generativelanguage.googleapis.com')return discord(url,init);
+    const result={id:'1',title:'새 도구 공개',summary:'새 도구가 준비됐다고 전했어요.',evidence:post.text};
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]});
+  });
+  const callbacks={attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
+  await processBriefJob({...collect,...callbacks},env);
+  const sends=queued.filter(j=>j.body.kind==='brief-send');
+  assert.deepEqual(sends.map(j=>j.body.guild).sort(),['2','4']);
+  assert.ok(sends.every(j=>!j.delaySeconds));
+  const job={...sends.find(j=>j.body.guild==='2'),...callbacks};
+  await processBriefJob(job,env);
+  assert.equal(messages.length,1);assert.equal(state.posts,1);assert.equal(state.patches,0);
+  const id=messages[0].id;assert.match(JSON.stringify(messages[0].components),/author\/status\/123/);
+  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'other',JSON.stringify({...article,author:'other',id:'124'})).run();
+  clock.mock.mockImplementation(()=>end+15000);
   await processBriefJob(job,env);await processBriefJob(job,env);
-  assert.equal(messages.length,1);assert.equal(messages[0].components[0].components[3].content.split('\n').at(-1),'-# @author');
+  assert.equal(messages[0].id,id);assert.equal(state.posts,1);assert.equal(state.patches,1);
+  assert.match(JSON.stringify(messages[0].components),/other\/status\/124/);
 });
 
 test('미설정 서버에도 발송하고 발송 대기 중에 끈 서버는 제외한다',async t=>{
