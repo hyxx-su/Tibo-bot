@@ -21,6 +21,30 @@ test('같은 원문의 예정 분류와 충돌하면 사이트 완료를 사용�
   assert.match(answer([post('102','in_progress')]),/반영 중이라는 공지/);
   assert.match(answer([post('102','unavailable')]),/분석을 아직 확인 못/);
 });
+test('같은 글의 완료와 다음 예고를 검증한 경우 날짜와 질문에 해당하는 회차를 답한다',()=>{
+  const when='2026-10-26T07:00:00Z';
+  const next=Date.parse('2026-10-27T07:00:00Z');
+  const record={...event('regular',when),verification_reason:'x_completion_and_schedule',source_type:'timeline_x'};
+  const forecast=post('100','scheduled',when,{time:{timestamp:next,relation:'deadline'}});
+  const reply=question=>answer([forecast],[record],question);
+  assert.match(reply({intent:'completed',dayOffset:0}),/오늘 정기 리셋이 실행/);
+  assert.match(reply({intent:'history'}),/마지막 정기 리셋 실행 기록.*10-26 16:00/);
+  assert.match(reply({intent:'timing',dayOffset:1}),/내일 16:00\(KST\)까지 초기화 예정/);
+  assert.match(reply({intent:'remaining'}),/공지한 기한까지/);
+  assert.match(reply({intent:'source'}),/https:\/\/codex-reset\.com\//);
+  assert.match(answer([forecast,post('101','in_progress')],[record],{intent:'completed'}),/반영 중/);
+  for(const invalid of [{...record,reset_type:'banked'},{...record,verification:'pending'},{...record,missing_count:1}]){
+    assert.doesNotMatch(answer([forecast],[invalid],{intent:'history'}),/사이트 발표 시각/);
+  }
+});
+test('근거에 내일이 있어도 날짜 변환 근거가 없으면 한국 시각을 만들지 않는다',()=>{
+  const record={...event(),verification_reason:'x_completion_and_schedule'};
+  const forecast=post('100','scheduled',record.announced_at,{evidence:'Tomorrow we reset everyone again.'});
+  const question={intent:'timing',dayOffset:1};
+  assert.match(answer([forecast],[record],question),/원문.*“내일”.*정확한 한국시간은 아직/);
+  assert.match(answer([forecast],[record],{intent:'timing'}),/“내일”.*정확한 한국시간은 아직/);
+  assert.doesNotMatch(answer([forecast],[record],question,now+86400000),/원문.*“내일”/);
+});
 test('새 예고 뒤의 취소 관련 언급으로 오래된 완료나 예고를 되살리지 않는다',()=>{
   const posts=[post('103','mentioned','2026-10-26T09:00:00Z'),post('102','scheduled')];
   assert.doesNotMatch(answer(posts),/실행된 기록|초기화 예정이야/);
@@ -73,6 +97,13 @@ test('기존 DB의 기준점 기록도 채팅에서 읽으며 추가 외부 조�
       assert.equal(ack,true);
     }
     await send();assert.match(sent.at(-1).content,/정기 리셋이 실행된 기록/);assert.equal(batches.at(-1),5);assert.deepEqual(sent.at(-1).allowed_mentions,{parse:[],replied_user:false});
+    const published=new Date().toISOString();
+    await db.prepare("INSERT INTO watched_posts(id,body,published_at,phase,discovered_at,analysis_json) VALUES('101','synthetic',?,'done',?,?)")
+      .bind(published,Date.now(),JSON.stringify({status:'scheduled',reset_type:'regular',evidence:'Tomorrow we reset again.'})).run();
+    await db.prepare("UPDATE site_reset_events SET announced_at=?,original_url='https://x.com/thsottiaux/status/101',source_type='timeline_x',verification_reason='x_completion_and_schedule'").bind(published).run();
+    await send('completed');assert.match(sent.at(-1).content,/정기 리셋이 실행/);
+    await send('timing');assert.match(sent.at(-1).content,/“내일”/);
+    await send('source');assert.match(sent.at(-1).content,/https:\/\/codex-reset\.com\//);
     await send('help');assert.equal(batches.at(-1),1);
     env.SITE_RESETS_ENABLED='false';await send();assert.equal(batches.at(-1),4);assert.doesNotMatch(sent.at(-1).content,/실행된 기록/);
     assert.equal((await db.prepare('SELECT phase FROM site_reset_events').first()).phase,'baseline');
