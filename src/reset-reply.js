@@ -101,6 +101,7 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
   if(question.intent==='personal')return '네 계정의 사용량은 확인할 수 없어. Tibo가 올린 초기화 공지 기준으로 알려줄게.';
   if(!state?.baseline_id||!Number.isFinite(state.last_success)||state.last_error||now-state.last_success>180000||state.last_success>now+60000)return '지금 새 공지를 확인 중이야. 조금 뒤에 다시 물어봐.';
   if(pending)return '새 글이 들어와서 확인 중이야. 잠깐만 기다려.';
+  const scope=Number.isInteger(question.dayOffset)?koreanDay(now+question.dayOffset*dayMs):null;
   const signals=[];
   for(const post of posts){
     if(!validId(post.id))continue;
@@ -119,16 +120,22 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
     if(event.original_url!==null&&!match)continue;
     // 원문 검증을 통과한 기록만 사용하며 상충하는 X 분석을 덮어쓰지 않는다.
     const samePost=match&&posts.find(post=>post.id===match[1]);
+    let schedule;
     if(samePost){
       let analysis;try{analysis=JSON.parse(samePost.analysis_json);}catch{continue;}
-      if(analysis?.status!=='completed'||analysis.reset_type!==event.reset_type)continue;
+      if(!analysis||analysis.reset_type!==event.reset_type)continue;
+      if(analysis.status==='scheduled'&&event.verification_reason==='x_completion_and_schedule'){
+        schedule=signals.find(signal=>!signal.site&&signal.id===samePost.id);
+        if(!schedule)continue;
+      }else if(analysis.status!=='completed')continue;
     }
     if(match){const index=signals.findIndex(signal=>!signal.site&&signal.id===match[1]);if(index>=0)signals.splice(index,1);}
-    signals.push({analysis:{status:'completed',reset_type:event.reset_type},at,id:match?.[1]??'0',site:true});
+    signals.push({analysis:{status:'completed',reset_type:event.reset_type},at,id:match?.[1]??'0',
+      site:event.source_type==='timeline_x'?'https://codex-reset.com/':'https://codex-resets.com/',schedule});
   }
   signals.sort((a,b)=>b.at-a.at||Number(Boolean(b.site))-Number(Boolean(a.site))||(BigInt(a.id)>BigInt(b.id)?-1:1));
   const newest=signals[0];
-  const sourceLink=signal=>signal.site?'https://codex-resets.com/':`https://x.com/thsottiaux/status/${signal.id}`;
+  const sourceLink=signal=>signal.site||`https://x.com/thsottiaux/status/${signal.id}`;
   if(question.intent==='history'){
     const completed=signals.find(signal=>signal.analysis.status==='completed'&&!['banked','unknown'].includes(signal.analysis.reset_type));
     if(completed?.site)return `최근 7일 범위에서 찾은 마지막 정기 리셋 실행 기록의 사이트 발표 시각은 ${formatKoreanTime(completed.at)}이야.`;
@@ -142,14 +149,27 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
     const lead=question.intent==='comparison'?'이전 답변과의 변경 여부는 단정할 수 없어. ':question.intent==='change'?'취소·연기 여부는 현재 분류만으로 확정할 수 없어. ':'';
     return lead+(newest?`저장된 최신 ${newest.site?'사이트 실행 기록의 발표 시각은':'관련 글은'} ${formatKoreanTime(newest.at)}이야. 저장된 분류는 ‘${labels[newest.analysis.status]??'확인 불가'}’야. 출처: ${sourceLink(newest)}`:'확인할 초기화 관련 원문은 아직 못 찾았어.');
   }
-  if(question.intent==='deadline')return '“까지·이전”은 완료 기한이라 그보다 일찍 될 수도 있어. 정확한 실행 시각이나 이미 완료됐다는 뜻은 아니야.'+(newest?.analysis.status==='scheduled'&&newest.analysis.time?.relation==='deadline'?' 최근 예고도 기한으로 해석됐어.':' 지금 글에 그 기한이 있는지는 원문을 확인해야 해.');
-  const scope=Number.isInteger(question.dayOffset)?koreanDay(now+question.dayOffset*dayMs):null;
+  // 같은 원문이 서로 다른 회차를 다룬 경우에만, 질문이 가리키는 일정으로 전환한다.
+  const asksSchedule=['timing','remaining','delay','deadline'].includes(question.intent);
+  const forQuestion=signals.map(signal=>{
+    if(!signal.schedule)return signal;
+    const scheduledAt=signal.schedule.analysis.time?.timestamp;
+    const wantsNext=scope?koreanDay(signal.at)!==scope||(asksSchedule&&Number.isFinite(scheduledAt)&&koreanDay(scheduledAt)===scope):asksSchedule;
+    return wantsNext?{...signal.schedule,mixed:true}:signal;
+  });
+  const first=forQuestion[0];
+  if(question.intent==='deadline')return '“까지·이전”은 완료 기한이라 그보다 일찍 될 수도 있어. 정확한 실행 시각이나 이미 완료됐다는 뜻은 아니야.'+(first?.analysis.status==='scheduled'&&first.analysis.time?.relation==='deadline'?' 최근 예고도 기한으로 해석됐어.':' 지금 글에 그 기한이 있는지는 원문을 확인해야 해.');
   const scopeName=({[-1]:'어제',0:'오늘',1:'내일',2:'모레'})[question.dayOffset]??'오늘';
-  if(scope&&question.dayOffset>0&&signals[0]?.analysis.status==='scheduled'&&!Number.isFinite(signals[0].analysis.time?.timestamp))return `${signals[0]?.analysis.reset_type==='banked'?'저장형 리셋 지급':'초기화'} 예고는 있어. 다만 ${scopeName} 일정인지는 아직 확인 못 했네.`;
+  if(first?.analysis.status==='scheduled'&&!Number.isFinite(first.analysis.time?.timestamp)){
+    const target=first.analysis.reset_type==='banked'?'저장형 리셋 지급':'초기화';
+    if(first.mixed&&(!scope||question.dayOffset===1)&&koreanDay(first.at)===koreanDay(now)&&/\btomorrow\b/i.test(first.analysis.evidence??''))
+      return `원문에는 다음 ${target} 일정이 “내일”이라고 나와. 정확한 한국시간은 아직 확인되지 않았어.`;
+    if(scope&&question.dayOffset>0)return `${target} 예고는 있어. 다만 ${scopeName} 일정인지는 아직 확인 못 했네.`;
+  }
   const matchesScope=signal=>koreanDay(signal.analysis.status==='scheduled'&&Number.isFinite(signal.analysis.time?.timestamp)?signal.analysis.time.timestamp:signal.at)===scope;
   // 오늘·미래 질문에서도 최신 완료 공지를 건너뛰어 과거 예고를 되살리지 않는다.
   // 완료 뒤의 단순 언급은 완료 사실을 지우지 않는다. 새로운 예고·진행·분석 불명은 건너뛰지 않는다.
-  const candidates=scope&&question.dayOffset<0?signals.filter(matchesScope):signals;
+  const candidates=scope&&question.dayOffset<0?forQuestion.filter(matchesScope):forQuestion;
   const actionable=candidates.find(signal=>signal.analysis.status!=='mentioned');
   const effective=candidates[0]?.analysis.status==='mentioned'&&actionable?.analysis.status==='completed'?actionable:candidates[0];
   const latest=!scope?effective:effective&&matchesScope(effective)?effective:null;
@@ -218,7 +238,7 @@ export async function processResetQuestionJob(message,env) {
       env.DB.prepare("SELECT EXISTS(SELECT 1 FROM watched_posts WHERE phase IN ('link','analyze','failed') AND analysis_json IS NULL) AS pending"),
     );
     const includeSiteResets=needsStatus&&env.WATCH_ENABLED==='true'&&env.SITE_RESETS_ENABLED==='true';
-    if(includeSiteResets)queries.push(env.DB.prepare("SELECT reset_type,announced_at,original_url,verification,missing_count FROM site_reset_events WHERE verification='verified' AND missing_count=0 AND announced_at>=? ORDER BY announced_at DESC LIMIT 100").bind(new Date(now-7*dayMs).toISOString()));
+    if(includeSiteResets)queries.push(env.DB.prepare("SELECT reset_type,announced_at,original_url,verification,verification_reason,source_type,missing_count FROM site_reset_events WHERE verification='verified' AND missing_count=0 AND announced_at>=? ORDER BY announced_at DESC LIMIT 100").bind(new Date(now-7*dayMs).toISOString()));
     const results=await env.DB.batch(queries);
     const databaseMs=Date.now()-now;
     if(results[0].results[0]?.active!==1){message.ack();console.log(JSON.stringify({service:'tibo-bot',event:'reset-question-skipped',reason:'inactive-server'}));return true;}
