@@ -214,6 +214,7 @@ test('각 서버의 구독 계정이 모두 끝나면 선정된 기사만 한 �
   }
   await scheduleBriefings(env,end);
   assert.deepEqual(queued.filter(j=>j.body.kind==='brief-account').map(j=>j.body.author).sort(),['author','empty','other']);
+  assert.ok(queued.every(j=>j.body.kind==='brief-account'));
   const callbacks={attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
   const collect=author=>processBriefJob({body:{kind:'brief-account',day:edition,author},...callbacks},env);
   const send={body:{kind:'brief-send',day:edition,guild:'2'},...callbacks};
@@ -235,6 +236,10 @@ test('각 서버의 구독 계정이 모두 끝나면 선정된 기사만 한 �
   await processBriefJob(send,env);assert.equal(state.posts,0);
 
   queued.length=0;clock.mock.mockImplementation(()=>end+6*60000);
+  await scheduleBriefings(env,end+5*60000);
+  assert.deepEqual(queued.filter(j=>j.body.kind==='brief-send').map(j=>j.body.guild),['4']);
+  assert.deepEqual(queued.filter(j=>j.body.kind==='brief-account').map(j=>j.body.author).sort(),['empty','other']);
+  queued.length=0;
   await collect('other');await processBriefJob(send,env);
   assert.equal(queued.length,0);assert.equal(state.posts,0);
   await collect('empty');
@@ -252,12 +257,15 @@ test('미설정 서버에도 발송하고 발송 대기 중에 끈 서버는 제
   t.mock.method(Date,'now',()=>end+60000);
   await env.DB.prepare("INSERT INTO guild_settings(guild_id,channel_id) VALUES('2','3')").run();
   await scheduleBriefings(env,end);
-  const job=queued.find(j=>j.body.kind==='brief-send');
-  assert.equal(job.body.guild,'2');
-  for(const author of briefingAccounts()){
+  assert.ok(queued.length>0&&queued.every(j=>j.body.kind==='brief-account'));
+  for(const {body:{author}} of queued){
     await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)')
       .bind(edition,author,JSON.stringify({...article,author})).run();
   }
+  queued.length=0;
+  await scheduleBriefings(env,end+5*60000);
+  const job=queued.find(j=>j.body.kind==='brief-send');
+  assert.equal(job.body.guild,'2');
   await env.DB.prepare("INSERT INTO news_subscriptions(guild_id,accounts,configured_at,event_id,enabled) VALUES('2','author',0,'100',0)").run();
   const deliveryJob={...job,attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
   await processBriefJob(deliveryJob,env);
@@ -426,16 +434,32 @@ test('Cron 중단 뒤 빠진 회차를 보존하고 완료한 채널과 수신 �
   env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
   const past=end-36*3600000;
   await env.DB.prepare('INSERT INTO briefing_clock VALUES(1,?)').bind(past).run();
-  for(const [guild,channel,enabled] of [['2','3',1],['4','5',1],['6','7',0]]){
-    await env.DB.prepare('INSERT INTO news_subscriptions VALUES(?,?,?,?,?,?)').bind(guild,channel,'author',0,'1',enabled).run();
+  for(const [guild,channel,author,enabled] of [['2','3','author',1],['4','5','other',1],['6','7','off',0]]){
+    await env.DB.prepare('INSERT INTO news_subscriptions VALUES(?,?,?,?,?,?)').bind(guild,channel,author,0,'1',enabled).run();
   }
   await env.DB.prepare('INSERT INTO news_receipts VALUES(?,?,?,?,?)').bind('5','brief:'+edition,'9',end,'90').run();
   await scheduleBriefings(env,end+2*3600000);
   assert.equal((await env.DB.prepare('SELECT COUNT(*) AS n FROM briefing_backlog').first()).n,3);
-  const sends=queued.map(j=>j.body).filter(j=>j.kind==='brief-send');
-  assert.equal(sends.length,5);assert.ok(sends.every(j=>j.guild!=='6'));
-  assert.ok(!sends.some(j=>j.guild==='4'&&j.day===edition));
+  assert.ok(queued.every(j=>j.body.kind==='brief-account'));
+  for(const [hours,accounts] of [[24,['author','other']],[12,['author','other']],[0,['author']]]){
+    const key=new Date(end-hours*3600000).toISOString();
+    assert.deepEqual(queued.filter(j=>j.body.day===key).map(j=>j.body.author).sort(),accounts);
+  }
   queued.length=0;await scheduleBriefings(env,end+2*3600000+60000);assert.equal(queued.length,0);
+});
+
+test('대기 중인 회차는 유휴 점검 한 번으로 건너뛰고 재시도 시각에 다시 처리한다',async t=>{
+  const env=await staging(t),queued=[];
+  env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
+  await env.DB.prepare('INSERT INTO briefing_clock VALUES(1,?)').bind(end).run();
+  await env.DB.prepare('INSERT INTO briefing_backlog(day,next_attempt) VALUES(?,?)').bind(edition,end+10*60000).run();
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author',0,'1',1)").run();
+  let reads=0;
+  const idleDB={prepare(sql){reads++;return env.DB.prepare(sql);}};
+  await scheduleBriefings({...env,DB:idleDB},end+5*60000);
+  assert.equal(reads,1);assert.deepEqual(queued,[]);
+  await scheduleBriefings(env,end+10*60000);
+  assert.deepEqual(queued.map(j=>j.body),[{kind:'brief-account',author:'author',day:edition}]);
 });
 
 test('장애 후 늦게 완료된 회차는 최종 카드의 POST 응답이 유실돼도 다시 보내거나 수정하지 않는다',async t=>{
