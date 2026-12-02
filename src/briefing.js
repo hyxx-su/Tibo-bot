@@ -114,8 +114,8 @@ async function pendingEditionRoutes(env,day,author=null) {
     LEFT JOIN briefing_delivery_state d ON d.day=? AND d.channel_id=s.channel_id
     WHERE s.enabled=1 AND s.channel_id IS NOT NULL AND s.configured_at<=? AND COALESCE(d.complete,0)=0
     AND (? IS NULL OR instr(','||s.accounts||',', ','||?||',')>0)
-    AND (d.day IS NOT NULL OR NOT EXISTS(SELECT 1 FROM news_receipts r
-      WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL))`)
+    AND NOT EXISTS(SELECT 1 FROM news_receipts r
+      WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
     .bind(...routeBindings(end),day,end,author,author,'brief:'+day).all();
   return routes;
 }
@@ -204,11 +204,15 @@ async function collectEdition(env,day,author,end) {
   const summary=await selectBrief(env,author,posts);
   const saved=await env.DB.prepare('INSERT OR IGNORE INTO news_editions SELECT ?,?,? WHERE '+owns)
     .bind(day,author,JSON.stringify(summary),...args).run();
-  // 첫 유효 기사는 정기 재점검을 기다리지 않는다. 늦은 기사도 같은 발송 키와 임대를 사용한다.
-  if(summary&&saved.meta.changes&&Date.now()-end<recoveryMs){
-    const routes=await pendingEditionRoutes(env,day,author);
-    await enqueueBriefJobs(env.PROBE_JOBS,routes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day}})));
-  }
+  if(!saved.meta.changes)return;
+  // 기사 없음(null)도 확정된 결과다. 마지막 구독 계정의 처리가 끝나면 다음 Cron을 기다리지 않는다.
+  const routes=await pendingEditionRoutes(env,day,author);
+  if(!routes.length)return;
+  const {results}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
+  const ready=new Set(results.map(row=>row.author));
+  const jobs=routes.filter(row=>row.accounts.split(',').every(account=>ready.has(account)))
+    .map(row=>({body:{kind:'brief-send',guild:row.guild_id,day}}));
+  await enqueueBriefJobs(env.PROBE_JOBS,jobs);
 }
 
 async function sendEdition(env,guild,day,end) {
@@ -216,18 +220,17 @@ async function sendEdition(env,guild,day,end) {
   if(!row?.enabled||!row.channel_id||row.configured_at>end)return;
   const accounts=row.accounts.split(',');
   const {results}=await env.DB.prepare('SELECT result FROM news_editions WHERE day=? AND author IN ('+accounts.map(()=>'?').join(',')+')').bind(day,...accounts).all();
-  const complete=results.length===accounts.length;
+  if(results.length!==accounts.length)return;
   const items=results.map(r=>JSON.parse(r.result)).filter(item=>item&&item.time>=row.configured_at)
     .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
-  if(!complete&&!items.length)return;
   const channel=row.channel_id,key='brief:'+day,signature=items.map(item=>item.id).join(',');
   const lease=Date.now()+120000;
   const state=await env.DB.prepare(`INSERT INTO briefing_delivery_state(day,channel_id,lease_until) VALUES(?,?,?)
     ON CONFLICT(day,channel_id) DO UPDATE SET lease_until=excluded.lease_until
-    WHERE complete=0 AND lease_until<=? RETURNING signature`).bind(day,channel,lease,Date.now()).first();
+    WHERE complete=0 AND lease_until<=? RETURNING channel_id`).bind(day,channel,lease,Date.now()).first();
   if(!state)return;
   try{
-    if(items.length&&state.signature!==signature){
+    if(items.length){
       const localDay=new Date(end+9*3600000).toISOString().slice(0,10);
       const payload=briefingPayload(localDay,items);
       // 날짜 줄의 비표시 Discord 컴포넌트 ID로 오전·오후 회차와 늦은 재전송을 구별한다.
@@ -239,16 +242,11 @@ async function sendEdition(env,guild,day,end) {
         const current=await briefingRoute(env.DB,guild,end);
         return current?.enabled===1&&current.channel_id===channel&&current.event_id===row.event_id&&current.configured_at===row.configured_at;
       };
-      const receipt=await env.DB.prepare('SELECT message_id FROM news_receipts WHERE channel_id=? AND delivery_key=?').bind(channel,key).first();
-      const options={guild,channel,key,name:'X News',payload,editionId,marker:dateFormat.format(new Date(end)),stillEnabled};
-      if(receipt&&!receipt.message_id){
-        // 이전 POST 응답이 유실됐을 때 먼저 당시 메시지 ID를 확정한 뒤 최신 기사로 수정한다.
-        const id=await webhookDelivery(env,options);
-        if(!id||!await webhookDelivery(env,{...options,editId:id}))return;
-      }else if(!await webhookDelivery(env,{...options,editId:receipt?.message_id}))return;
+      const id=await webhookDelivery(env,{guild,channel,key,name:'X News',payload,editionId,marker:dateFormat.format(new Date(end)),stillEnabled});
+      if(!id)return;
     }
-    await env.DB.prepare('UPDATE briefing_delivery_state SET signature=?,complete=? WHERE day=? AND channel_id=? AND lease_until=?')
-      .bind(signature,Number(complete),day,channel,lease).run();
+    await env.DB.prepare('UPDATE briefing_delivery_state SET signature=?,complete=1 WHERE day=? AND channel_id=? AND lease_until=?')
+      .bind(signature,day,channel,lease).run();
   }finally{
     await env.DB.prepare('UPDATE briefing_delivery_state SET lease_until=0 WHERE day=? AND channel_id=? AND lease_until=?').bind(day,channel,lease).run();
   }
