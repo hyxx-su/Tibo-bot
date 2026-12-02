@@ -10,11 +10,32 @@ const defaultsChangedAt=Date.UTC(2026,11,2,0);
 const editionIntervalMs=12*3600000;
 // 한국시간 08:30과 20:30은 UTC 23:30과 11:30이다.
 const utcOffsetMs=(11*60+30)*60000;
+const preparationMs=10*60000;
+// 이전 회차의 미완료 작업은 당시의 수집 구간을 그대로 복원한다.
+const firstPreparedEdition=Date.UTC(2026,11,2,11,30);
 const recoveryMs=3600000;
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
 
 function latestEdition(now) {
   return Math.floor((now-utcOffsetMs)/editionIntervalMs)*editionIntervalMs+utcOffsetMs;
+}
+
+function collectionCutoff(edition) {
+  return edition>=firstPreparedEdition?edition-preparationMs:edition;
+}
+
+function secondsUntil(timestamp) {
+  return Math.max(0,Math.ceil((timestamp-Date.now())/1000));
+}
+
+function postTime(post) {
+  const listed=publishedTimestamp(post);
+  // 미러의 게시 시각은 분 단위다. 마감과 같은 분에 올라온 글은 X ID의 밀리초로 구분한다.
+  if(listed!==null&&/^\d{17,20}$/.test(post.id)){
+    const exact=Number(BigInt(post.id)>>22n)+1288834974657;
+    if(exact>=listed&&exact-listed<60000)return exact;
+  }
+  return listed;
 }
 
 export function briefingAccounts(value=defaultAccounts) {
@@ -24,9 +45,15 @@ export function briefingAccounts(value=defaultAccounts) {
 }
 
 export function briefingCandidates(posts,author,end) {
-  return posts.filter(p=>p.author===author && /^\d{1,20}$/.test(p.id) && p.text?.trim() &&
-    publishedTimestamp(p)>end-editionIntervalMs && publishedTimestamp(p)<=end)
-    .sort((a,b)=>publishedTimestamp(b)-publishedTimestamp(a)).slice(0,12);
+  const previous=end-editionIntervalMs;
+  const start=collectionCutoff(previous),cutoff=collectionCutoff(end);
+  const timestamp=end>=firstPreparedEdition?postTime:publishedTimestamp;
+  return posts.filter(p=>p.author===author && /^\d{1,20}$/.test(p.id) && p.text?.trim())
+    .map(post=>({post,time:timestamp(post)})).filter(({post,time})=>{
+      // 첫 사전 수집은 직전 구버전이 분 단위로 이미 포함한 글까지 건너뛴다.
+      const atStart=end===firstPreparedEdition?publishedTimestamp(post):time;
+      return atStart>start&&time<=cutoff;
+    }).sort((a,b)=>b.time-a.time).slice(0,12).map(({post})=>post);
 }
 
 export async function selectBrief(env,author,posts) {
@@ -65,7 +92,7 @@ export async function selectBrief(env,author,posts) {
     result.title.length>100||result.summary.length>350)throw new Error('Unsupported briefing summary');
   if(/everyone I know|people I know/i.test(source.text) && ![result.title,result.summary].every(s=>/아는|알고 (?:지내|지내는|있는)|지인|주변|알던/.test(s)))
     throw new Error('Briefing lost attribution scope');
-  return {author,id:source.id,time:publishedTimestamp(source),title:result.title,summary:result.summary};
+  return {author,id:source.id,time:postTime(source),title:result.title,summary:result.summary};
 }
 
 export function briefingPayload(day,items) {
@@ -128,6 +155,7 @@ async function scheduleEdition(env,day,now) {
   const end=Date.parse(day);
   const routes=await pendingEditionRoutes(env,day);
   if(!routes.length){
+    if(now<end)return; // 발행 전에 새로 켠 서버가 있을 수 있어 정각에 다시 확인한다.
     await env.DB.batch(['briefing_backlog','briefing_delivery_state','briefing_source_pages','news_source_leases']
       .map(table=>env.DB.prepare('DELETE FROM '+table+' WHERE day=?').bind(day)));
     return;
@@ -136,15 +164,22 @@ async function scheduleEdition(env,day,now) {
   const {results:ready}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
   for(const row of ready)accounts.delete(row.author);
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
-  jobs.push(...routes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:ready.length?0:30})));
+  // 사전 준비 중에는 모든 결과를 확보한 구독만 정각 발송을 예약한다.
+  const prepared=new Set(ready.map(row=>row.author));
+  const sendRoutes=now<end?routes.filter(row=>row.accounts.split(',').every(a=>prepared.has(a))):routes;
+  const delaySeconds=now<end?secondsUntil(end):(ready.length?0:30);
+  jobs.push(...sendRoutes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds})));
   await enqueueBriefJobs(env.PROBE_JOBS,jobs);
+  const retryInterval=(now-end<recoveryMs?5:15)*60000;
+  const retryAt=now<end?now-now%retryInterval+retryInterval:now+retryInterval;
   await env.DB.prepare('UPDATE briefing_backlog SET next_attempt=? WHERE day=?')
-    .bind(now+(now-end<recoveryMs?5:15)*60000,day).run();
+    .bind(retryAt,day).run();
 }
 
 export async function scheduleBriefings(env,now) {
   if(env.X_NEWS_ENABLED!=='true'||new Date(now).getUTCMinutes()%5!==0)return;
-  const current=latestEdition(now);
+  const upcoming=latestEdition(now+preparationMs);
+  const current=now>=collectionCutoff(upcoming)?upcoming:upcoming-editionIntervalMs;
   const clock=await env.DB.prepare('SELECT scheduled_through FROM briefing_clock WHERE id=1').first();
   let through=clock?.scheduled_through??(now-current<recoveryMs?current-editionIntervalMs:current);
   if(!clock)await env.DB.prepare('INSERT OR IGNORE INTO briefing_clock VALUES(1,?)').bind(through).run();
@@ -186,8 +221,8 @@ async function collectEdition(env,day,author,end) {
       posts=briefingCandidates([...merged.values()],author,end).map(({id,author,date,text,context})=>({id,author,date,text:text.slice(0,3000),
         ...(context?.length?{context:context.slice(-2).map(c=>({author:c.author,relation:c.relation,text:c.text.slice(0,600)}))}:{})}));
       const tail=page.posts.filter(p=>!p.pinned).at(-1);
-      const tailTime=tail?publishedTimestamp(tail):null;
-      const finished=!page.nextCursor||posts.length===12||(tailTime!==null&&tailTime<=end-editionIntervalMs);
+      const tailTime=tail?(end>=firstPreparedEdition?postTime(tail):publishedTimestamp(tail)):null;
+      const finished=!page.nextCursor||posts.length===12||(tailTime!==null&&tailTime<=collectionCutoff(end-editionIntervalMs));
       if(!finished&&page.nextCursor===cursor){
         await env.DB.prepare('DELETE FROM briefing_source_pages WHERE day=? AND author=? AND '+owns).bind(day,author,...args).run();
         throw new Error('Timeline cursor did not advance');
@@ -210,8 +245,9 @@ async function collectEdition(env,day,author,end) {
   if(!routes.length)return;
   const {results}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
   const ready=new Set(results.map(row=>row.author));
+  const delaySeconds=secondsUntil(end);
   const jobs=routes.filter(row=>row.accounts.split(',').every(account=>ready.has(account)))
-    .map(row=>({body:{kind:'brief-send',guild:row.guild_id,day}}));
+    .map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds}));
   await enqueueBriefJobs(env.PROBE_JOBS,jobs);
 }
 
@@ -256,7 +292,10 @@ export async function processBriefJob(message,env) {
   const {kind,author,guild,day}=message.body??{};
   if(!['brief-account','brief-send'].includes(kind))return false;
   const end=Date.parse(day);
-  if(env.X_NEWS_ENABLED!=='true'||end!==latestEdition(end)||Date.now()<end){message.ack();return true;}
+  if(env.X_NEWS_ENABLED!=='true'||end!==latestEdition(end)||Date.now()<collectionCutoff(end)){message.ack();return true;}
+  if(kind==='brief-send'&&Date.now()<end){
+    message.retry({delaySeconds:secondsUntil(end)});return true;
+  }
   try{
     if(!await env.DB.prepare('SELECT 1 FROM briefing_backlog WHERE day=?').bind(day).first()){message.ack();return true;}
     if(kind==='brief-account')await collectEdition(env,day,author,end);
