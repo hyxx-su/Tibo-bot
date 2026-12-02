@@ -175,40 +175,45 @@ test('전용 채널을 지정하면 계정 없는 확인 카드를 보내고 같
   assert.match(await configureGuild(env,{...job,interactionId:'105'}),/저장됐지만/);
 });
 
-test('공유 수집 작업에서 첫 기사가 준비되면 즉시 발송하고 이후 기사는 같은 카드를 한 번만 수정한다',async t=>{
+test('각 서버의 구독 계정이 모두 끝나면 선정된 기사만 한 번에 전송한다',async t=>{
   const env=await staging(t),{messages,state}=discordFixture(t);
   const queued=[];
   env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
-  for(const guild of ['2','4'])await env.DB.prepare('INSERT INTO news_subscriptions(guild_id,channel_id,accounts,configured_at,event_id) VALUES(?,?,?,?,?)').bind(guild,'3','author,other',end-7200000,'100').run();
-  await scheduleBriefings(env,end-60000);assert.equal(queued.length,0);
-  await scheduleBriefings(env,end);assert.equal(queued.filter(j=>j.body.kind==='brief-account').length,2);
-  const collect=queued.find(j=>j.body.author==='author');
-  queued.length=0;
+  for(const [guild,channel,accounts] of [['2','3','author,other,empty'],['4','5','author']]){
+    await env.DB.prepare('INSERT INTO news_subscriptions VALUES(?,?,?,?,?,1)').bind(guild,channel,accounts,end-7200000,'100').run();
+  }
+  await scheduleBriefings(env,end);
+  assert.deepEqual(queued.filter(j=>j.body.kind==='brief-account').map(j=>j.body.author).sort(),['author','empty','other']);
+  const callbacks={attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
+  const collect=author=>processBriefJob({body:{kind:'brief-account',day:edition,author},...callbacks},env);
+  const send={body:{kind:'brief-send',day:edition,guild:'2'},...callbacks};
   const clock=t.mock.method(Date,'now',()=>end+10000);
-  // 확보한 입력으로 실제 계정 분석·저장 경로를 실행한다. 두 번째 계정의 응답은 늦게 도착한다.
-  const post={...source,text:'A new tool is ready.'};
-  await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,'author',JSON.stringify([post])).run();
   env.GEMINI_API_KEY='fixture';
   const discord=globalThis.fetch;
+  const post={...source,text:'A new tool is ready.'};
   t.mock.method(globalThis,'fetch',async(url,init)=>{
     if(new URL(url).hostname!=='generativelanguage.googleapis.com')return discord(url,init);
     const result={id:'1',title:'새 도구 공개',summary:'새 도구가 준비됐다고 전했어요.',evidence:post.text};
     return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]});
   });
-  const callbacks={attempts:1,ack(){},retry(){assert.fail('unexpected retry');}};
-  await processBriefJob({...collect,...callbacks},env);
-  const sends=queued.filter(j=>j.body.kind==='brief-send');
-  assert.deepEqual(sends.map(j=>j.body.guild).sort(),['2','4']);
-  assert.ok(sends.every(j=>!j.delaySeconds));
-  const job={...sends.find(j=>j.body.guild==='2'),...callbacks};
-  await processBriefJob(job,env);
-  assert.equal(messages.length,1);assert.equal(state.posts,1);assert.equal(state.patches,0);
-  const id=messages[0].id;assert.match(JSON.stringify(messages[0].components),/author\/status\/123/);
-  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'other',JSON.stringify({...article,author:'other',id:'124'})).run();
-  clock.mock.mockImplementation(()=>end+15000);
-  await processBriefJob(job,env);await processBriefJob(job,env);
-  assert.equal(messages[0].id,id);assert.equal(state.posts,1);assert.equal(state.patches,1);
-  assert.match(JSON.stringify(messages[0].components),/other\/status\/124/);
+  for(const [author,posts] of [['author',[post]],['other',[{...post,author:'other',id:'124'}]],['empty',[]]]){
+    await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,author,JSON.stringify(posts)).run();
+  }
+  queued.length=0;
+  await collect('author');
+  assert.deepEqual(queued.map(j=>j.body.guild),['4']);
+  await processBriefJob(send,env);assert.equal(state.posts,0);
+
+  queued.length=0;clock.mock.mockImplementation(()=>end+6*60000);
+  await collect('other');await processBriefJob(send,env);
+  assert.equal(queued.length,0);assert.equal(state.posts,0);
+  await collect('empty');
+  assert.equal((await env.DB.prepare("SELECT result FROM news_editions WHERE author='empty'").first()).result,'null');
+  assert.deepEqual(queued.map(j=>j.body),[send.body]);assert.ok(!queued[0].delaySeconds);
+  await processBriefJob(send,env);await processBriefJob(send,env);
+  assert.equal(state.posts,1);assert.equal(state.patches,0);
+  const content=JSON.stringify(messages[0].components);
+  assert.match(content,/author\/status\/123/);assert.match(content,/other\/status\/124/);
 });
 
 test('미설정 서버에도 발송하고 발송 대기 중에 끈 서버는 제외한다',async t=>{
@@ -357,21 +362,38 @@ test('Cron 중단 뒤 빠진 회차를 보존하고 완료한 채널과 수신 �
   queued.length=0;await scheduleBriefings(env,end+2*3600000+60000);assert.equal(queued.length,0);
 });
 
-test('임시 브리핑의 누락 기사는 기존 웹후크 메시지에 한 번만 보완한다',async t=>{
-  const env=await staging(t),{state,messages}=discordFixture(t);env.PROBE_JOBS={async sendBatch(){}};
+test('장애 후 늦게 완료된 회차는 최종 카드의 POST 응답이 유실돼도 다시 보내거나 수정하지 않는다',async t=>{
+  const env=await staging(t),{state,messages}=discordFixture(t);
   await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author,other',0,'1',1)").run();
   await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
   await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'author',JSON.stringify(article)).run();
   t.mock.method(Date,'now',()=>end+2*86400000);
-  const job={body:{kind:'brief-send',guild:'2',day:edition},ack(){},retry(){assert.fail('unexpected retry')}};
-  await processBriefJob(job,env);
-  const id=messages[0].id;
+  const job={body:{kind:'brief-send',guild:'2',day:edition},attempts:1,ack(){},retry(){this.retried=true;}};
+  await processBriefJob(job,env);assert.equal(messages.length,0);
   await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'other',JSON.stringify({...article,id:'124',author:'other'})).run();
+  state.fail='lost';await processBriefJob(job,env);
+  assert.ok(job.retried);const original=messages[0];
   await processBriefJob(job,env);await processBriefJob(job,env);
-  assert.equal(state.posts,1);assert.equal(messages[0].id,id);
-  const content=JSON.stringify(messages[0].components);
+  assert.equal(state.posts,1);assert.equal(state.patches,0);
+  assert.equal((await env.DB.prepare('SELECT message_id FROM news_receipts').first()).message_id,original.id);
+  const content=JSON.stringify(original.components);
   assert.match(content,/author\/status\/123/);assert.match(content,/other\/status\/124/);assert.match(content,/지연 발송/);
-  assert.equal((await env.DB.prepare('SELECT complete FROM briefing_delivery_state').first()).complete,1);
+});
+
+test('이전 버전이 발송한 부분 카드는 예약 재점검과 남아 있는 전송 작업 모두 건너뛴다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t),queued=[];
+  env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
+  t.mock.method(Date,'now',()=>end+600000);
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author,other',0,'1',1)").run();
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  await env.DB.prepare("INSERT INTO briefing_delivery_state VALUES(?,'3','123',0,0)").bind(edition).run();
+  await webhookDelivery(env,{guild:'2',channel:'3',key:'brief:'+edition,name:'X News',payload:briefingPayload(day,[article]),marker:day});
+  for(const [author,result] of [['author',article],['other',{...article,id:'124',author:'other'}]]){
+    await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,author,JSON.stringify(result)).run();
+  }
+  await processBriefJob({body:{kind:'brief-send',guild:'2',day:edition},ack(){},retry(){assert.fail('unexpected retry');}},env);
+  await scheduleBriefings(env,end+600000);
+  assert.equal(queued.length,0);assert.equal(state.posts,1);assert.equal(state.patches,0);
 });
 
 test('POST 직전 재시작한 빈 예약은 이력에 발송이 없음을 확인한 뒤 다시 보낸다',async t=>{
