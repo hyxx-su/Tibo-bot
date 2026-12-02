@@ -99,6 +99,36 @@ test('12시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 
   assert.match(briefingPayload(day,[article]).components[0].components[3].content,/https:\/\/x.com\/author\/status\/123/);
 });
 
+test('20분 사전 수집 전환 전후의 게시글은 정확히 한 회차에 속한다',()=>{
+  const lastOld=Date.parse('2026-12-02T08:30:00+09:00');
+  const first=Date.parse('2026-12-02T20:30:00+09:00');
+  const next=Date.parse('2026-12-03T08:30:00+09:00');
+  const times=[lastOld-1,lastOld,lastOld+1,first-600000,first-600000+1,first,next-600000,next-600000+1];
+  const posts=times.map((time,i)=>({...source,id:String(i+1),date:new Date(time).toISOString()}));
+  const ids=slot=>briefingCandidates(posts,'author',slot).map(p=>p.id);
+  assert.deepEqual(ids(lastOld),['2','1']);
+  assert.deepEqual(ids(first),['4','3']);
+  assert.deepEqual(ids(next),['7','6','5']);
+});
+
+test('분 단위 미러 시각으로 보낸 과거 글은 제외하고 새 마감 직후의 글은 X ID로 다음 회차에 포함한다',()=>{
+  const previous=Date.parse('2026-12-02T08:30:00+09:00');
+  const first=Date.parse('2026-12-02T20:30:00+09:00');
+  const next=Date.parse('2026-12-03T08:30:00+09:00');
+  const cutoff=first-600000;
+  function mirroredPost(time,date){
+    const id=(BigInt(time-1288834974657)<<22n).toString();
+    return {...source,id,date};
+  }
+  const old=mirroredPost(previous+30000,'Dec 1, 2026 · 11:30 PM UTC');
+  const atCutoff=mirroredPost(cutoff,'Dec 2, 2026 · 11:20 AM UTC');
+  const afterCutoff=mirroredPost(cutoff+1,'Dec 2, 2026 · 11:20 AM UTC');
+  const posts=[old,atCutoff,afterCutoff];
+  assert.deepEqual(briefingCandidates(posts,'author',previous),[old]);
+  assert.deepEqual(briefingCandidates(posts,'author',first),[atCutoff]);
+  assert.deepEqual(briefingCandidates(posts,'author',next),[afterCutoff]);
+});
+
 test('타인 글 ID·근거 없는 인용·제목에서 넓어진 주장 범위를 거부한다',async t=>{
   const result={id:'1',title:'내가 아는 사람들의 도구 복귀 요청',summary:'내가 아는 사람들이 도구의 복귀를 원한다고 했다.',evidence:source.text};
   t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]}));
@@ -265,6 +295,52 @@ test('한국시간 오전·오후 8시 30분을 따로 발행하고 자정 경�
   }
   assert.equal(messages.length,2);
   assert.ok(messages.every(m=>m.components[0].components[1].content==='-# 2026년 11월 24일 화요일'));
+});
+
+test('오후·오전 20분에 수집하고 30분 전에는 전송하지 않으며 늦은 분석도 한 번만 발송한다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t),queued=[];
+  env.PROBE_JOBS={async sendBatch(batch){queued.push(...batch);}};
+  const evening=Date.parse('2026-12-02T20:30:00+09:00');
+  const morning=Date.parse('2026-12-03T08:30:00+09:00');
+  let now=evening-15*60000;
+  t.mock.method(Date,'now',()=>now);
+  await env.DB.prepare('INSERT INTO briefing_clock VALUES(1,?)').bind(evening-12*3600000).run();
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author,empty',0,'1',1)").run();
+  const callbacks={attempts:1,ack(){},retry(){}};
+  for(const [i,slot] of [evening,morning].entries()){
+    const key=new Date(slot).toISOString();
+    queued.length=0;
+    now=slot-15*60000;await scheduleBriefings(env,now);
+    assert.ok(queued.every(j=>j.body.day!==key));
+    queued.length=0;
+    now=slot-10*60000+(i===1?42000:0);await scheduleBriefings(env,now);
+    const collects=queued.filter(j=>j.body.kind==='brief-account'&&j.body.day===key);
+    assert.deepEqual(collects.map(j=>j.body.author).sort(),['author','empty']);
+    assert.equal((await env.DB.prepare('SELECT scheduled_through FROM briefing_clock').first()).scheduled_through,slot);
+    const send={body:{kind:'brief-send',day:key,guild:'2'},...callbacks};
+    const collect={...collects.find(j=>j.body.author==='empty'),...callbacks};
+    await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(key,'author',JSON.stringify({...article,time:slot-20*60000})).run();
+    await env.DB.prepare("INSERT INTO briefing_source_pages VALUES(?,'empty',NULL,'[]')").bind(key).run();
+    queued.length=0;
+    if(i===1){
+      now=slot-5*60000;await scheduleBriefings(env,now);
+      assert.deepEqual(queued.filter(j=>j.body.day===key).map(j=>j.body.kind+':'+j.body.author),['brief-account:empty']);
+      queued.length=0;
+      now=slot;await processBriefJob(send,env);
+      assert.equal(state.posts,1);
+    }
+    now=i===0?slot-8*60000+123:slot+62000;
+    await processBriefJob(collect,env);
+    const ready=queued.find(j=>j.body.kind==='brief-send'&&j.body.day===key);
+    assert.ok(ready);
+    assert.equal(ready.delaySeconds??0,Math.max(0,Math.ceil((slot-now)/1000)));
+    if(i===0){
+      now=slot-1;await processBriefJob(send,env);assert.equal(state.posts,0);
+      now=slot;
+    }
+    await processBriefJob(send,env);await processBriefJob(send,env);
+    assert.equal(state.posts,i+1);assert.equal(state.patches,0);
+  }
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
