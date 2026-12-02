@@ -125,6 +125,19 @@ for(const scheduled of [false,true])test('생략형 완료는 문맥으로 검�
   assert.match(resetNotification(post,result),/초기화 관련 내용 감지/);
 });
 
+test('생략형 재검토에서 부모만 제시한 유형은 비우고 현재 발언의 완료 근거를 검증한다',async t=>{
+  const post=reply('It went through for everybody.');
+  const verified={...summary(post.text,'모두에게 적용 완료','모두에게 적용됐다고 말했다.'),status:'completed',reset_type:'regular',type_evidence:'quota resets',evidence:post.text};
+  const needsContext={reading:'needs_context',title_ko:'',summary_ko:'',evidence:''};
+  modelReplies(t,needsContext,verified,needsContext,{...verified,evidence:parentText},needsContext,{...verified,type_evidence:'made up type'});
+  const run=()=>analyzeReset({GEMINI_API_KEY:'fixture'},post,{reviewCode:'analysis_type_evidence'});
+  const result=await run();
+  assert.equal(result.status,'completed');assert.equal(result.evidence,post.text);
+  assert.equal(result.reset_type,'unknown');assert.equal(result.type_evidence,'');
+  await assert.rejects(run,error=>error.code==='analysis_evidence');
+  await assert.rejects(run,error=>error.code==='analysis_type_evidence');
+});
+
 test('문맥이 필요한 답글의 원래 리셋 근거가 거부됐다면 그 오류를 유지한다',async t=>{
   const post=reply('Every last one of them.');
   const draft={...summary(post.text,'전부라고 답한 Tibo','전부라고 답했다.'),status:'completed',evidence:parentText};
