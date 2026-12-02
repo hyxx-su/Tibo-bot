@@ -3,12 +3,14 @@ import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
 import {webhookDelivery} from './news-webhook.js';
 
-const defaultAccounts='poteto,elonmusk,theo,bcherny,officiallogank';
+const previousDefaults='poteto,elonmusk,theo,bcherny,officiallogank';
+const defaultAccounts=previousDefaults+',sama';
+// 이전 기본 목록을 그대로 저장하던 서버에 적용하되, 과거 회차와 이후의 명시적 선택을 보존한다.
+const defaultsChangedAt=Date.UTC(2026,11,2,0);
 const editionIntervalMs=12*3600000;
 // 한국시간 08:30과 20:30은 UTC 23:30과 11:30이다.
 const utcOffsetMs=(11*60+30)*60000;
 const recoveryMs=3600000;
-const sourceGraceMs=5*60000;
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
 
 function latestEdition(now) {
@@ -84,17 +86,21 @@ export function briefingPayload(day,items) {
 
 // 전용 채널이 없는 구독은 발송 시점의 Tibo 게시글 채널을 따른다.
 const briefingRoutes=`SELECT s.guild_id,COALESCE(s.channel_id,g.channel_id) AS channel_id,
-  s.accounts,s.enabled,s.event_id,
+  CASE WHEN s.accounts=?1 AND s.configured_at<?2 AND ?3>=?2 THEN ?4 ELSE s.accounts END AS accounts,s.enabled,s.event_id,
   MAX(s.configured_at,CASE WHEN s.channel_id IS NULL THEN COALESCE(g.activated_at,0) ELSE 0 END) AS configured_at
   FROM news_subscriptions s LEFT JOIN guild_settings g ON g.guild_id=s.guild_id
   WHERE g.active=1 OR g.guild_id IS NULL
   UNION ALL
-  SELECT g.guild_id,g.channel_id,? AS accounts,1 AS enabled,g.config_event AS event_id,g.activated_at AS configured_at
+  SELECT g.guild_id,g.channel_id,CASE WHEN ?3>=?2 THEN ?4 ELSE ?1 END AS accounts,1 AS enabled,g.config_event AS event_id,g.activated_at AS configured_at
   FROM guild_settings g WHERE g.active=1 AND NOT EXISTS(
     SELECT 1 FROM news_subscriptions s WHERE s.guild_id=g.guild_id)`;
 
-export function briefingRoute(db,guild){
-  return db.prepare(`SELECT * FROM (${briefingRoutes}) WHERE guild_id=?`).bind(defaultAccounts,guild).first();
+function routeBindings(asOf){
+  return [previousDefaults,defaultsChangedAt,asOf,defaultAccounts];
+}
+
+export function briefingRoute(db,guild,asOf=Date.now()){
+  return db.prepare(`SELECT * FROM (${briefingRoutes}) WHERE guild_id=?`).bind(...routeBindings(asOf),guild).first();
 }
 
 export function briefingStatus(row){
@@ -102,14 +108,25 @@ export function briefingStatus(row){
   return row?.channel_id?'켜짐 · <#'+row.channel_id+'>':'켜짐 · Tibo 게시글 채널 설정 대기';
 }
 
-async function scheduleEdition(env,day,now) {
+async function pendingEditionRoutes(env,day,author=null) {
   const end=Date.parse(day);
   const {results:routes}=await env.DB.prepare(`SELECT s.guild_id,s.accounts FROM (${briefingRoutes}) s
     LEFT JOIN briefing_delivery_state d ON d.day=? AND d.channel_id=s.channel_id
     WHERE s.enabled=1 AND s.channel_id IS NOT NULL AND s.configured_at<=? AND COALESCE(d.complete,0)=0
+    AND (? IS NULL OR instr(','||s.accounts||',', ','||?||',')>0)
     AND (d.day IS NOT NULL OR NOT EXISTS(SELECT 1 FROM news_receipts r
       WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL))`)
-    .bind(defaultAccounts,day,end,'brief:'+day).all();
+    .bind(...routeBindings(end),day,end,author,author,'brief:'+day).all();
+  return routes;
+}
+
+async function enqueueBriefJobs(queue,jobs) {
+  for(let i=0;i<jobs.length;i+=100)await queue.sendBatch(jobs.slice(i,i+100));
+}
+
+async function scheduleEdition(env,day,now) {
+  const end=Date.parse(day);
+  const routes=await pendingEditionRoutes(env,day);
   if(!routes.length){
     await env.DB.batch(['briefing_backlog','briefing_delivery_state','briefing_source_pages','news_source_leases']
       .map(table=>env.DB.prepare('DELETE FROM '+table+' WHERE day=?').bind(day)));
@@ -119,8 +136,8 @@ async function scheduleEdition(env,day,now) {
   const {results:ready}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
   for(const row of ready)accounts.delete(row.author);
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
-  jobs.push(...routes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:30})));
-  for(let i=0;i<jobs.length;i+=100)await env.PROBE_JOBS.sendBatch(jobs.slice(i,i+100));
+  jobs.push(...routes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds:ready.length?0:30})));
+  await enqueueBriefJobs(env.PROBE_JOBS,jobs);
   await env.DB.prepare('UPDATE briefing_backlog SET next_attempt=? WHERE day=?')
     .bind(now+(now-end<recoveryMs?5:15)*60000,day).run();
 }
@@ -185,16 +202,21 @@ async function collectEdition(env,day,author,end) {
   }
   if(cursor)return;
   const summary=await selectBrief(env,author,posts);
-  await env.DB.prepare('INSERT OR IGNORE INTO news_editions SELECT ?,?,? WHERE '+owns).bind(day,author,JSON.stringify(summary),...args).run();
+  const saved=await env.DB.prepare('INSERT OR IGNORE INTO news_editions SELECT ?,?,? WHERE '+owns)
+    .bind(day,author,JSON.stringify(summary),...args).run();
+  // 첫 유효 기사는 정기 재점검을 기다리지 않는다. 늦은 기사도 같은 발송 키와 임대를 사용한다.
+  if(summary&&saved.meta.changes&&Date.now()-end<recoveryMs){
+    const routes=await pendingEditionRoutes(env,day,author);
+    await enqueueBriefJobs(env.PROBE_JOBS,routes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day}})));
+  }
 }
 
 async function sendEdition(env,guild,day,end) {
-  const row=await briefingRoute(env.DB,guild);
+  const row=await briefingRoute(env.DB,guild,end);
   if(!row?.enabled||!row.channel_id||row.configured_at>end)return;
   const accounts=row.accounts.split(',');
   const {results}=await env.DB.prepare('SELECT result FROM news_editions WHERE day=? AND author IN ('+accounts.map(()=>'?').join(',')+')').bind(day,...accounts).all();
   const complete=results.length===accounts.length;
-  if(!complete&&Date.now()-end<sourceGraceMs)throw new Error('Waiting for source');
   const items=results.map(r=>JSON.parse(r.result)).filter(item=>item&&item.time>=row.configured_at)
     .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
   if(!complete&&!items.length)return;
@@ -214,7 +236,7 @@ async function sendEdition(env,guild,day,end) {
       dateline.id=editionId;
       if(Date.now()-end>=recoveryMs)dateline.content+=' · '+new Date(end+9*3600000).toISOString().slice(11,16)+' KST · 지연 발송';
       const stillEnabled=async()=>{
-        const current=await briefingRoute(env.DB,guild);
+        const current=await briefingRoute(env.DB,guild,end);
         return current?.enabled===1&&current.channel_id===channel&&current.event_id===row.event_id&&current.configured_at===row.configured_at;
       };
       const receipt=await env.DB.prepare('SELECT message_id FROM news_receipts WHERE channel_id=? AND delivery_key=?').bind(channel,key).first();
@@ -244,7 +266,7 @@ export async function processBriefJob(message,env) {
     message.ack();
   }catch(error){
     const mirrorStatus=/^Post source unavailable: (\d{3})$/.exec(error.message);
-    const errors={'Unsupported briefing summary':'evidence','Briefing lost attribution scope':'attribution','Waiting for source':'awaiting_source'};
+    const errors={'Unsupported briefing summary':'evidence','Briefing lost attribution scope':'attribution'};
     const reason=errors[error.message]??(mirrorStatus?'source_http':error.code==='model_http'?'model_http':'external_or_storage');
     console.log(JSON.stringify({event:'briefing-retry',kind,reason,status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null)}));
     if(message.attempts<3)message.retry({delaySeconds:Math.max(60,error.retryAfter??0)});else message.ack();
