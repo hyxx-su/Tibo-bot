@@ -37,7 +37,7 @@ function analysisModel(env) {
   return model;
 }
 
-async function requestAnalysis(env,post,reviewCode,onRequest,{timeoutMs=45000}={}) {
+async function requestAnalysis(env,post,reviewCode,onRequest,{timeoutMs=45000,implicitReply=false}={}) {
   const model=analysisModel(env);
   onRequest();
   const response=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,{
@@ -97,7 +97,7 @@ OUTPUT EVIDENCE
 - evidence: mentioned에서는 실행이 일어났다는 증명이 아니라 질문·요청·취소·부정·회상·단순 언급 자체의 문장이 근거다. 그 문장을 그대로 복사하며 빈 문자열로 두지 않는다. 상대방만 리셋을 언급했고 현재 글은 이모지 반응이나 다른 주제의 논평이라면 unrelated다. 관련 상태의 근거는 현재 글 또는 동일 작성자의 문맥에서만 연속된 구절을 복사한다. completed/in_progress는 반드시 현재 text의 구절을 사용한다. 부정·일부·진행 중이라는 제한을 잘라 반대 의미의 근거로 제시하지 않는다. unrelated는 빈 문자열이다.
 - time_expression: scheduled인 경우 현재 유효한 초기화 시각·기한의 연속된 원문 표현만 그대로 복사한다. by/before/at/within 같은 기한·시각 구분과 next도 포함한다. 예: 'By midnight PST', 'tomorrow at 9am PT', 'in 2 hours', 'within the next 3 hours'. within을 in으로 바꾸지 않는다. EOD/soon 같은 모호한 표현을 자정이나 임의의 시각으로 풀어 쓰지 않는다. 현재 글에서 수정·취소한 과거 시간은 추출하지 않는다. completed/in_progress/mentioned/unrelated 또는 유효한 시간 표현이 없으면 빈 문자열이다.
 - 날짜·시간대·제품·적용 대상을 만들지 않는다. 게시 시각을 초기화 실행 시각으로 쓰지 않는다.
-Return only the schema fields. validation_feedback is an internal error code: correct that issue without inventing evidence. Before output, verify title and every bullet against source actors, negation, scope, tense and uncertainty.`,post,reviewCode)}]},
+Return only the schema fields. validation_feedback is an internal error code: correct that issue without inventing evidence. Before output, verify title and every bullet against source actors, negation, scope, tense and uncertainty.`,post,reviewCode)},...(implicitReply?[{text:'The current answer may omit the object supplied by its parent. Interpret status from what Tibo actually says, with the current words as evidence. If only the other author specifies the reset type, return unknown and empty type_evidence.'}]:[])]},
       contents:[{role:'user',parts:[{text:JSON.stringify({...analysisInput(post),...(reviewCode?{validation_feedback:reviewCode}:{})})}]}],
       generationConfig:{maxOutputTokens:2048,thinkingConfig:{thinkingLevel:'MEDIUM'},responseMimeType:'application/json',responseSchema:{type:'OBJECT',propertyOrdering:['title_ko','summary_items','title_evidence','status','reset_type','type_evidence','evidence','time_expression'],properties:{title_evidence:{type:'ARRAY',items:{type:'STRING'},minItems:1,maxItems:4},status:{type:'STRING',enum:statuses},reset_type:{type:'STRING',enum:resetTypes},type_evidence:{type:'STRING'},title_ko:{type:'STRING'},summary_items:{type:'ARRAY',items:{type:'OBJECT',properties:{text:{type:'STRING'},evidence:{type:'ARRAY',items:{type:'STRING'},minItems:1,maxItems:4}},required:['text','evidence']},minItems:1,maxItems:4},evidence:{type:'STRING'},time_expression:{type:'STRING'}},required:['title_evidence','status','reset_type','type_evidence','title_ko','summary_items','evidence','time_expression']}},
     }),
@@ -138,6 +138,11 @@ Return only the schema fields. validation_feedback is an internal error code: co
   const acknowledgement=/^(?:thanks|thank you)[!. ]*$/i.test(post.text.trim());
   if(acknowledgement||/^(?:where (?:did you (?:see|hear) (?:that|this)|was (?:that|this) (?:confirmed|announced))|(?:what(?:'s| is) the )?source)[?!. ]*$/i.test(post.text.trim())&&(post.context??[]).length>0&&(post.context??[]).every(source=>source.author&&source.author!=='thsottiaux')){
     result.status='unrelated';result.reset_type='unknown';result.type_evidence='';result.evidence='';result.time_expression='';
+  }
+  // 생략형임을 별도로 확인한 답글에서는 타인에게서만 찾은 유형을 비우고, 아래에서 현재 발언의 상태 근거는 그대로 검증한다.
+  if(implicitReply&&['regular','banked'].includes(result.reset_type)&&typeof result.type_evidence==='string'&&result.type_evidence.trim()&&
+    !post.text.includes(result.type_evidence)&&post.context.some(source=>source.text.includes(result.type_evidence))){
+    result.reset_type='unknown';result.type_evidence='';
   }
   const resetType=result.reset_type??'unknown',typeEvidence=result.type_evidence??'';
   if(!resetTypes.includes(resetType)||typeof typeEvidence!=='string')throw new Error('Invalid reset type');
@@ -347,7 +352,7 @@ async function analyzeReplyAttribution(env,post,reviewCode,options,onRequest,sta
     const check=await readReplyAlone(env,post,remaining(),onRequest);
     if(check.analysis)return {...check.analysis,usage:check.usage};
     if(!await reserve())throw analysisError(reviewCode,'Reset evidence missing');
-    const result=await requestAnalysis(env,post,reviewCode,onRequest,{timeoutMs:remaining()});
+    const result=await requestAnalysis(env,post,reviewCode,onRequest,{timeoutMs:remaining(),implicitReply:true});
     return {...result,usage:combinedUsage(check.usage,result.usage)};
   }
 
