@@ -22,6 +22,7 @@
     "X_NEWS_ENABLED": "false",
     "WATCH_ENABLED": "false",
     "SITE_RESETS_ENABLED": "false",
+    "SITE_RESET_TIMELINE_FROM": "2026-12-02T00:00:00Z",
     "RESET_ANALYSIS_DAILY_LIMIT": "100",
     "RESET_ANALYSIS_MODEL": "gemini-3.1-flash-lite",
     "GATEWAY_ENABLED": "false",
