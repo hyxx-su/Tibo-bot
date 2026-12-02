@@ -164,10 +164,10 @@ async function scheduleEdition(env,day,now) {
   const {results:ready}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
   for(const row of ready)accounts.delete(row.author);
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
-  // 사전 준비 중에는 모든 결과를 확보한 구독만 정각 발송을 예약한다.
+  // 늦은 회차도 마지막 계정 완료 시 깨어나므로 미완료 구독에는 발송 작업이 필요 없다.
   const prepared=new Set(ready.map(row=>row.author));
-  const sendRoutes=now<end?routes.filter(row=>row.accounts.split(',').every(a=>prepared.has(a))):routes;
-  const delaySeconds=now<end?secondsUntil(end):(ready.length?0:30);
+  const sendRoutes=routes.filter(row=>row.accounts.split(',').every(a=>prepared.has(a)));
+  const delaySeconds=secondsUntil(end);
   jobs.push(...sendRoutes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds})));
   await enqueueBriefJobs(env.PROBE_JOBS,jobs);
   const retryInterval=(now-end<recoveryMs?5:15)*60000;
@@ -180,7 +180,10 @@ export async function scheduleBriefings(env,now) {
   if(env.X_NEWS_ENABLED!=='true'||new Date(now).getUTCMinutes()%5!==0)return;
   const upcoming=latestEdition(now+preparationMs);
   const current=now>=collectionCutoff(upcoming)?upcoming:upcoming-editionIntervalMs;
-  const clock=await env.DB.prepare('SELECT scheduled_through FROM briefing_clock WHERE id=1').first();
+  const clock=await env.DB.prepare(`SELECT scheduled_through,
+    EXISTS(SELECT 1 FROM briefing_backlog WHERE next_attempt<=?) AS has_due
+    FROM briefing_clock WHERE id=1`).bind(now).first();
+  if(clock&&clock.scheduled_through>=current&&!clock.has_due)return;
   let through=clock?.scheduled_through??(now-current<recoveryMs?current-editionIntervalMs:current);
   if(!clock)await env.DB.prepare('INSERT OR IGNORE INTO briefing_clock VALUES(1,?)').bind(through).run();
   const slots=[];
