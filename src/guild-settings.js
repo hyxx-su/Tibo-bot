@@ -1,4 +1,4 @@
-import {briefingAccounts,briefingRoute,briefingStatus} from './briefing.js';
+import {briefingAccounts,briefingRoute,briefingStatus,retainedBriefingAccountsSql} from './briefing.js';
 import {findNewsHook} from './news-webhook.js';
 import {discordApi,validId} from './discord-api.js';
 export {discordApi,validId};
@@ -69,7 +69,7 @@ export async function configureGuild(env,job) {
   const now=Date.now();
   if(briefing){
     const accounts=briefingAccounts(job.accounts);
-    if(!accounts)return '공개 X 계정 1~8개를 쉼표로 구분해 주세요. Tibo는 별도 게시글 알림에서 관리해요.';
+    if(!accounts)return '공개 X 계정 1~9개를 쉼표로 구분해 주세요. Tibo는 별도 게시글 알림에서 관리해요.';
     if(channelId&&!(keepChannel&&!job.briefingToggle&&current?.enabled===0)){
       try{await findNewsHook(env,job.guildId,channelId,'X News');}
       catch(error){if(error.status===403)return '이 채널에서 봇에 웹후크 관리 권한을 허용한 뒤 다시 설정해 주세요.';throw error;}
@@ -79,12 +79,12 @@ export async function configureGuild(env,job) {
     const configuredAt=job.briefingToggle&&!off&&current?.enabled?current.configured_at:now;
     const saved=await env.DB.prepare(`INSERT INTO news_subscriptions(guild_id,channel_id,accounts,configured_at,event_id,enabled) VALUES(?,?,?,?,?,?)
       ON CONFLICT(guild_id) DO UPDATE SET channel_id=CASE WHEN ? THEN channel_id ELSE excluded.channel_id END,
-        accounts=CASE WHEN ? THEN excluded.accounts ELSE accounts END,
+        accounts=CASE WHEN ? THEN excluded.accounts WHEN enabled=excluded.enabled AND ? THEN accounts ELSE ${retainedBriefingAccountsSql} END,
         enabled=CASE WHEN ? THEN enabled ELSE excluded.enabled END,
         configured_at=CASE WHEN enabled=excluded.enabled AND ? THEN configured_at ELSE excluded.configured_at END,event_id=excluded.event_id
       WHERE CAST(excluded.event_id AS INTEGER)>CAST(event_id AS INTEGER) RETURNING guild_id`)
       .bind(job.guildId,keepChannel?null:channelId,accounts.join(','),configuredAt,job.interactionId,off?0:1,
-        Number(keepChannel),Number(job.accounts!==undefined),Number(accountsOnly),Number(job.briefingToggle===true)).first();
+        Number(keepChannel),Number(job.accounts!==undefined),Number(job.briefingToggle===true),Number(accountsOnly),Number(job.briefingToggle===true)).first();
     if(!saved&&keepChannel)return '이미 처리했거나 더 최근의 브리핑 설정이 있어요.';
     if(off)return 'X 브리핑을 껐어요.';
     const route=await briefingRoute(env.DB,job.guildId);

@@ -3,10 +3,11 @@ import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
 import {webhookDelivery} from './news-webhook.js';
 
-const previousDefaults='poteto,elonmusk,theo,bcherny,officiallogank';
-const defaultAccounts=previousDefaults+',sama';
-// 이전 기본 목록을 그대로 저장하던 서버에 적용하되, 과거 회차와 이후의 명시적 선택을 보존한다.
-const defaultsChangedAt=Date.UTC(2026,11,2,0);
+const originalDefaults='poteto,elonmusk,theo,bcherny,officiallogank';
+const samaDefaults=originalDefaults+',sama';
+const defaultAccounts=samaDefaults+',openai,claudeai,geminiapp';
+const samaAddedAt=Date.UTC(2026,11,2,0);
+const officialAccountsAddedAt=Date.UTC(2026,11,3,3,30);
 const editionIntervalMs=12*3600000;
 // 한국시간 08:30과 20:30은 UTC 23:30과 11:30이다.
 const utcOffsetMs=(11*60+30)*60000;
@@ -38,10 +39,16 @@ function postTime(post) {
   return listed;
 }
 
-export function briefingAccounts(value=defaultAccounts) {
+function defaultAccountsAt(asOf) {
+  if(asOf<samaAddedAt)return originalDefaults;
+  if(asOf<officialAccountsAddedAt)return samaDefaults;
+  return defaultAccounts;
+}
+
+export function briefingAccounts(value=defaultAccountsAt(Date.now())) {
   if(typeof value!=='string'||value.length>180)return null;
   const accounts=[...new Set(value.trim().toLowerCase().split(/[\s,]+/).map(s=>s.replace(/^@/,'')))];
-  return accounts.length<=8 && accounts.every(s=>/^[a-z0-9_]{1,15}$/.test(s)&&s!=='thsottiaux')?accounts:null;
+  return accounts.length<=9 && accounts.every(s=>/^[a-z0-9_]{1,15}$/.test(s)&&s!=='thsottiaux')?accounts:null;
 }
 
 export function briefingCandidates(posts,author,end) {
@@ -111,23 +118,29 @@ export function briefingPayload(day,items) {
   return {flags:32768,components:[{type:17,components:sections}]};
 }
 
+// 같은 옛 기본 목록을 전환 이후에 직접 선택한 서버에는 새 계정을 덧붙이지 않는다.
+function effectiveAccountsSql(row,defaults) {
+  return `CASE WHEN ${row}.accounts='${originalDefaults}' AND ${row}.configured_at<${samaAddedAt} THEN ${defaults}
+    WHEN ${row}.accounts='${samaDefaults}' AND ${row}.configured_at<${officialAccountsAddedAt} AND ${defaults}='${defaultAccounts}' THEN ${defaults}
+    ELSE ${row}.accounts END`;
+}
+
+// 채널만 변경할 때도 같은 SQL 규칙을 기존 행에 적용해 동시 계정 변경을 덮어쓰지 않는다.
+export const retainedBriefingAccountsSql=effectiveAccountsSql('news_subscriptions','excluded.accounts');
+
 // 전용 채널이 없는 구독은 발송 시점의 Tibo 게시글 채널을 따른다.
 const briefingRoutes=`SELECT s.guild_id,COALESCE(s.channel_id,g.channel_id) AS channel_id,
-  CASE WHEN s.accounts=?1 AND s.configured_at<?2 AND ?3>=?2 THEN ?4 ELSE s.accounts END AS accounts,s.enabled,s.event_id,
+  ${effectiveAccountsSql('s','?1')} AS accounts,s.enabled,s.event_id,
   MAX(s.configured_at,CASE WHEN s.channel_id IS NULL THEN COALESCE(g.activated_at,0) ELSE 0 END) AS configured_at
   FROM news_subscriptions s LEFT JOIN guild_settings g ON g.guild_id=s.guild_id
   WHERE g.active=1 OR g.guild_id IS NULL
   UNION ALL
-  SELECT g.guild_id,g.channel_id,CASE WHEN ?3>=?2 THEN ?4 ELSE ?1 END AS accounts,1 AS enabled,g.config_event AS event_id,g.activated_at AS configured_at
+  SELECT g.guild_id,g.channel_id,?1 AS accounts,1 AS enabled,g.config_event AS event_id,g.activated_at AS configured_at
   FROM guild_settings g WHERE g.active=1 AND NOT EXISTS(
     SELECT 1 FROM news_subscriptions s WHERE s.guild_id=g.guild_id)`;
 
-function routeBindings(asOf){
-  return [previousDefaults,defaultsChangedAt,asOf,defaultAccounts];
-}
-
 export function briefingRoute(db,guild,asOf=Date.now()){
-  return db.prepare(`SELECT * FROM (${briefingRoutes}) WHERE guild_id=?`).bind(...routeBindings(asOf),guild).first();
+  return db.prepare(`SELECT * FROM (${briefingRoutes}) WHERE guild_id=?`).bind(defaultAccountsAt(asOf),guild).first();
 }
 
 export function briefingStatus(row){
@@ -143,7 +156,7 @@ async function pendingEditionRoutes(env,day,author=null) {
     AND (? IS NULL OR instr(','||s.accounts||',', ','||?||',')>0)
     AND NOT EXISTS(SELECT 1 FROM news_receipts r
       WHERE r.channel_id=s.channel_id AND r.delivery_key=? AND r.message_id IS NOT NULL)`)
-    .bind(...routeBindings(end),day,end,author,author,'brief:'+day).all();
+    .bind(defaultAccountsAt(end),day,end,author,author,'brief:'+day).all();
   return routes;
 }
 
