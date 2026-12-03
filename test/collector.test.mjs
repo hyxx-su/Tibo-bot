@@ -15,7 +15,7 @@ const mf=new Miniflare({
   script:implementation+`\nexport default {async fetch(request){try{
     const url=new URL(request.url);
     if(url.searchParams.get('mode')==='parse')return Response.json(await parseTimeline(await fetch('https://fixture.test/')));
-    if(url.searchParams.get('mode')==='page')return Response.json(await collectTimelinePage(undefined,'page+2',url.searchParams.get('author')));
+    if(url.searchParams.get('mode')==='page')return Response.json(await collectTimelinePage(undefined,'page+2',url.searchParams.get('author'),{allowQuoteOnly:url.searchParams.has('briefing')}));
     return Response.json(await collectLatestPost(url.searchParams.get('base')??undefined));
   }catch(error){return Response.json({error:error.message},{status:503});}}};`,
   outboundService:async(request)=>{
@@ -112,6 +112,27 @@ try{
   });
   const item=(username,id,text,quote='')=>`<div class="timeline-item" data-username="${username}"><a class="tweet-link" href="/${username}/status/${id}"></a><div class="tweet-body"><div class="tweet-header"><span class="tweet-date"><a title="Nov 1, 2026 · 6:00 AM UTC"></a></span></div><div class="tweet-content">${text}</div>${quote}</div></div>`;
   const quote=(username,id,text)=>`<div class="quote quote-big"><a class="quote-link" href="/${username}/status/${id}"></a><span class="tweet-date"><a title="Nov 1, 2026 · 5:00 AM UTC"></a></span><div class="quote-text">${text}</div></div>`;
+  const briefingPage='http://test/?mode=page&author=newsdesk&briefing';
+  await test('브리핑은 본문 없는 직접 인용과 해당 계정의 다른 글을 함께 수집한다',async()=>{
+    scenario='custom';
+    customHtml=item('NewsDesk',302,'',quote('reporter',270,'Quoted statement'))+item('NewsDesk',301,'Our own update')+item('reporter',299,'Another author');
+    const response=await mf.dispatchFetch(briefingPage);
+    assert.equal(response.status,200);
+    const {posts}=await response.json();
+    assert.deepEqual(posts.map(post=>[post.author,post.id,post.text]),[['newsdesk','302',''],['newsdesk','301','Our own update']]);
+    assert.deepEqual(posts[0].context.map(s=>[s.author,s.relation,s.via,s.text]),[['reporter','quote','302','Quoted statement']]);
+    assert.equal((await mf.dispatchFetch('http://test/?mode=page&author=newsdesk')).status,503);
+  });
+  for(const [description,html] of [
+    ['공백 인용',item('newsdesk',302,'',quote('reporter',270,'  '))],
+    ['미래 게시물 인용',item('newsdesk',302,'',quote('reporter',310,'Some text'))],
+    ['상대방 글의 간접 인용','<div class="thread-line">'+item('reporter',301,'Thread',quote('writer',270,'Quoted earlier'))+item('newsdesk',302,'')+'</div>'],
+    ['발행 시각 누락',item('newsdesk',302,'',quote('reporter',270,'Quoted statement')).replace('title="Nov 1, 2026 · 6:00 AM UTC"','')],
+    ['게시자와 원문 링크 불일치',item('newsdesk',302,'',quote('reporter',270,'Quoted statement')).replace('/newsdesk/status/302','/other/status/302')],
+  ])await test('브리핑의 빈 본문을 허용하지 않는다: '+description,async()=>{
+    scenario='custom';customHtml=html;
+    assert.equal((await mf.dispatchFetch(briefingPage)).status,503);
+  });
   await test('답글 대상이 첨부한 인용 본문도 중복 없이 제한된 문맥에 전달한다',async()=>{
     scenario='custom';customHtml='<div class="thread-line">'+item('someone',201,'A useful launch',quote('team',200,'A new editor has launched.'))+item('thsottiaux',202,'Exactly!')+'</div>'+item('thsottiaux',203,'Separate post');
     const rows=await(await mf.dispatchFetch('http://test/?mode=parse')).json();
