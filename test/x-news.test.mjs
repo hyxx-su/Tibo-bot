@@ -70,27 +70,52 @@ function discordFixture(t){
 }
 const delivery={guild:'2',channel:'3',key:'qa:123',name:'Tibo',marker:'https://x.com/thsottiaux/status/123',payload:{content:'https://x.com/thsottiaux/status/123'}};
 
-test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초과를 거절한다',()=>{
-  assert.deepEqual(briefingAccounts(),['poteto','elonmusk','theo','bcherny','officiallogank','sama']);
+test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초과를 거절한다',t=>{
+  t.mock.method(Date,'now',()=>Date.UTC(2026,11,3,3,30));
+  const accounts=['poteto','elonmusk','theo','bcherny','officiallogank','sama','openai','claudeai','geminiapp'];
+  assert.deepEqual(briefingAccounts(),accounts);
+  assert.deepEqual(briefingAccounts(accounts.map(a=>'@'+a).join(' ')),accounts);
   assert.deepEqual(briefingAccounts('@ONE, one @two'),['one','two']);
-  for(const bad of ['','x.com/path','thsottiaux',Array.from({length:9},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
+  for(const bad of ['','x.com/path','thsottiaux',Array.from({length:10},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
 });
 
 test('기본 계정 변경을 적용할 때 과거 회차와 사용자가 저장한 계정 목록을 보존한다',async t=>{
   const env=await staging(t);
   const cutoff=Date.parse('2026-12-02T09:00:00+09:00');
+  const officialCutoff=Date.parse('2026-12-03T12:30:00+09:00');
   const previous='poteto,elonmusk,theo,bcherny,officiallogank';
   const updated=previous+',sama';
+  const official=updated+',openai,claudeai,geminiapp';
   await env.DB.prepare("INSERT INTO guild_settings(guild_id,channel_id) VALUES('1','3')").run();
-  for(const [guild,accounts,when] of [['2',previous,cutoff-1000],['4','custom,another',cutoff-1000],['5',previous,cutoff+1000]]){
+  for(const [guild,accounts,when] of [['2',previous,cutoff-1000],['4','custom,another',cutoff-1000],['5',previous,cutoff],['6',updated,officialCutoff-1],['7',updated,officialCutoff]]){
     await env.DB.prepare("INSERT INTO news_subscriptions VALUES(?,'3',?,?,'1',1)").bind(guild,accounts,when).run();
   }
   for(const guild of ['1','2']){
     assert.equal((await briefingRoute(env.DB,guild,cutoff-1)).accounts,previous);
     assert.equal((await briefingRoute(env.DB,guild,cutoff)).accounts,updated);
   }
-  assert.equal((await briefingRoute(env.DB,'4',cutoff+2000)).accounts,'custom,another');
-  assert.equal((await briefingRoute(env.DB,'5',cutoff+2000)).accounts,previous);
+  for(const guild of ['1','2','6']){
+    assert.equal((await briefingRoute(env.DB,guild,officialCutoff-1)).accounts,updated);
+    assert.equal((await briefingRoute(env.DB,guild,officialCutoff)).accounts,official);
+  }
+  assert.equal((await briefingRoute(env.DB,'4',officialCutoff)).accounts,'custom,another');
+  assert.equal((await briefingRoute(env.DB,'5',officialCutoff)).accounts,previous);
+  assert.equal((await briefingRoute(env.DB,'7',officialCutoff)).accounts,updated);
+});
+
+test('채널과 수신 여부만 변경하면 전환된 기본 계정과 명시적으로 저장한 목록을 보존한다',async t=>{
+  const env=await staging(t);discordFixture(t);
+  const cutoff=Date.parse('2026-12-03T12:30:00+09:00');
+  t.mock.method(Date,'now',()=>cutoff+1000);
+  const previous='poteto,elonmusk,theo,bcherny,officiallogank,sama';
+  const job={guildId:'2',channelId:'3',userId:'9',interactionId:'101',notificationType:'briefing'};
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2',NULL,?,?,'1',1)").bind(previous,cutoff-1).run();
+  await configureGuild(env,job);
+  assert.equal((await briefingRoute(env.DB,'2')).accounts,previous+',openai,claudeai,geminiapp');
+  await configureGuild(env,{...job,accounts:previous,interactionId:'102'});
+  await configureGuild(env,{...job,disable:true,briefingToggle:true,interactionId:'103'});
+  await configureGuild(env,{...job,briefingToggle:true,interactionId:'104'});
+  assert.equal((await briefingRoute(env.DB,'2')).accounts,previous);
 });
 
 test('12시간·작성자 경계 내 글만 선택하고 검증된 ID로 원문 링크를 만든다',()=>{
