@@ -11,9 +11,10 @@ const officialAccountsAddedAt=Date.UTC(2026,11,3,3,30);
 const editionIntervalMs=12*3600000;
 // 한국시간 08:30과 20:30은 UTC 23:30과 11:30이다.
 const utcOffsetMs=(11*60+30)*60000;
-const preparationMs=10*60000;
+const preparationMs=3600000;
 // 이전 회차의 미완료 작업은 당시의 수집 구간을 그대로 복원한다.
 const firstPreparedEdition=Date.UTC(2026,11,2,11,30);
+const firstHourAheadEdition=Date.UTC(2026,11,3,11,30);
 const recoveryMs=3600000;
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
 
@@ -22,7 +23,8 @@ function latestEdition(now) {
 }
 
 function collectionCutoff(edition) {
-  return edition>=firstPreparedEdition?edition-preparationMs:edition;
+  if(edition>=firstHourAheadEdition)return edition-preparationMs;
+  return edition>=firstPreparedEdition?edition-10*60000:edition;
 }
 
 function secondsUntil(timestamp) {
@@ -212,9 +214,8 @@ export async function scheduleBriefings(env,now) {
   for(const {day} of due)await scheduleEdition(env,day,now);
 }
 
-async function collectEdition(env,day,author,end) {
+async function collectEdition(env,day,author,end,lease) {
   if(await env.DB.prepare('SELECT 1 FROM news_editions WHERE day=? AND author=?').bind(day,author).first())return;
-  const lease=Date.now()+120000;
   const claimed=await env.DB.prepare(`INSERT INTO news_source_leases VALUES(?,?,?)
     ON CONFLICT(day,author) DO UPDATE SET lease_until=excluded.lease_until
     WHERE lease_until<=? RETURNING author`).bind(day,author,lease,Date.now()).first();
@@ -225,7 +226,8 @@ async function collectEdition(env,day,author,end) {
   const args=[day,author,lease];
   // 페이지마다 상위 12개 후보와 다음 커서를 함께 보관한다. AI 장애 시에는 확보한 후보로 분석만 재시도한다.
   if(!previous||cursor){
-    for(let i=0;i<2;i++){
+    // AI 분석과 마지막 저장 시간을 확보한 상태에서 연속 페이지를 읽는다.
+    for(let i=0;i<4&&(i===0||Date.now()+60000<lease);i++){
       let page;
       try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author,{allowQuoteOnly:true});}
       catch(error){
@@ -251,7 +253,11 @@ async function collectEdition(env,day,author,end) {
       if(!cursor)break;
     }
   }
-  if(cursor)return;
+  if(cursor){
+    // 커서 저장 뒤 기존 임대가 끝날 때 이 계정만 이어서 처리한다. Cron은 유실된 큐 작업을 복구한다.
+    await env.PROBE_JOBS.send({kind:'brief-account',author,day},{delaySeconds:secondsUntil(lease)});
+    return;
+  }
   const summary=await selectBrief(env,author,posts);
   const saved=await env.DB.prepare('INSERT OR IGNORE INTO news_editions SELECT ?,?,? WHERE '+owns)
     .bind(day,author,JSON.stringify(summary),...args).run();
@@ -312,9 +318,13 @@ export async function processBriefJob(message,env) {
   if(kind==='brief-send'&&Date.now()<end){
     message.retry({delaySeconds:secondsUntil(end)});return true;
   }
+  let accountLeaseUntil=0;
   try{
     if(!await env.DB.prepare('SELECT 1 FROM briefing_backlog WHERE day=?').bind(day).first()){message.ack();return true;}
-    if(kind==='brief-account')await collectEdition(env,day,author,end);
+    if(kind==='brief-account'){
+      accountLeaseUntil=Date.now()+120000;
+      await collectEdition(env,day,author,end,accountLeaseUntil);
+    }
     else await sendEdition(env,guild,day,end);
     message.ack();
   }catch(error){
@@ -322,7 +332,8 @@ export async function processBriefJob(message,env) {
     const errors={'Unsupported briefing summary':'evidence','Briefing lost attribution scope':'attribution'};
     const reason=errors[error.message]??(mirrorStatus?'source_http':error.code==='model_http'?'model_http':'external_or_storage');
     console.log(JSON.stringify({event:'briefing-retry',kind,reason,status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null)}));
-    if(message.attempts<3)message.retry({delaySeconds:Math.max(60,error.retryAfter??0)});else message.ack();
+    // 임대가 살아 있을 때 재시도하면 claim 없이 끝나므로, 실제 재획득할 수 있는 시각을 지정한다.
+    if(message.attempts<3)message.retry({delaySeconds:Math.max(60,secondsUntil(accountLeaseUntil),error.retryAfter??0)});else message.ack();
   }
   return true;
 }
