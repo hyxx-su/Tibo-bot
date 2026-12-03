@@ -227,7 +227,7 @@ async function collectEdition(env,day,author,end) {
   if(!previous||cursor){
     for(let i=0;i<2;i++){
       let page;
-      try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author);}
+      try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author,{allowQuoteOnly:true});}
       catch(error){
         if(cursor && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message))
           await env.DB.prepare('DELETE FROM briefing_source_pages WHERE day=? AND author=? AND '+owns).bind(day,author,...args).run();

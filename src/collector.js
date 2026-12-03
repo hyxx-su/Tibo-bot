@@ -74,7 +74,7 @@ export async function parseTimeline(response) {
 
 const timelineSources=['https://nitter.mie.foundation','https://nitter.tiekoetter.is'];
 
-async function readTimelineSource(baseUrl,cursor,author) {
+async function readTimelineSource(baseUrl,cursor,author,allowQuoteOnly) {
   const url=new URL(`/${author}/with_replies`,baseUrl);
   if(cursor)url.searchParams.set('cursor',cursor);
   const response=await fetch(url,{
@@ -83,21 +83,26 @@ async function readTimelineSource(baseUrl,cursor,author) {
   });
   if(!response.ok){await response.body?.cancel();throw new Error('Post source unavailable: '+response.status);}
   const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)),author);
-  if(!page.posts.length||page.posts.some(post=>!post.date||(!post.text.trim()&&!post.hasMedia)))throw new Error('Post source returned no complete post');
+  const complete=page.posts.length>0&&page.posts.every(post=>{
+    // 브리핑에서는 직접 인용만 한 정상 글이 같은 페이지의 다른 기사 수집을 막지 않게 한다.
+    const directQuote=allowQuoteOnly&&post.context?.some(source=>source.relation==='quote'&&source.via===post.id&&source.text.trim());
+    return post.date&&(post.text.trim()||post.hasMedia||directQuote);
+  });
+  if(!complete)throw new Error('Post source returned no complete post');
   return page;
 }
 
-export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo) {
+export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo,{allowQuoteOnly=false}={}) {
   if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
   // 구 배포 설정으로 실행 중인 작업도 동일한 신규 경로를 사용한다.
   const preferred=baseUrl==='https://x.noodl3.net'?timelineSources[0]:baseUrl.replace(/\/$/,'');
   if(!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
   try{
-    return await readTimelineSource(preferred,cursor,author);
+    return await readTimelineSource(preferred,cursor,author,allowQuoteOnly);
   }catch{
     const fallback=timelineSources.find(source=>source!==preferred);
     console.warn(JSON.stringify({event:'timeline-source-fallback',from:preferred,to:fallback}));
-    return readTimelineSource(fallback,cursor,author);
+    return readTimelineSource(fallback,cursor,author,allowQuoteOnly);
   }
 }
 
