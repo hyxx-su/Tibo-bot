@@ -136,6 +136,18 @@ test('20분 사전 수집 전환 전후의 게시글은 정확히 한 회차에 
   assert.deepEqual(ids(next),['7','6','5']);
 });
 
+test('한 시간 사전 수집으로 전환해도 마감 직후 글은 다음 회차에 한 번만 배정한다',()=>{
+  const morning=Date.parse('2026-12-03T08:30:00+09:00');
+  const evening=morning+12*3600000;
+  const tomorrow=evening+12*3600000;
+  const times=[morning-600000,morning-600000+1,evening-3600000,evening-3600000+1,tomorrow-3600000];
+  const posts=times.map((time,i)=>({...source,id:String(i+1),date:new Date(time).toISOString()}));
+  const ids=end=>briefingCandidates(posts,'author',end).map(post=>post.id);
+  assert.deepEqual(ids(morning),['1']);
+  assert.deepEqual(ids(evening),['3','2']);
+  assert.deepEqual(ids(tomorrow),['5','4']);
+});
+
 test('분 단위 미러 시각으로 보낸 과거 글은 제외하고 새 마감 직후의 글은 X ID로 다음 회차에 포함한다',()=>{
   const previous=Date.parse('2026-12-02T08:30:00+09:00');
   const first=Date.parse('2026-12-02T20:30:00+09:00');
@@ -374,6 +386,52 @@ test('오후·오전 20분에 수집하고 30분 전에는 전송하지 않으�
     await processBriefJob(send,env);await processBriefJob(send,env);
     assert.equal(state.posts,i+1);assert.equal(state.patches,0);
   }
+});
+
+test('새 회차는 07:30·19:30부터 준비하고, 08:30·20:30까지 완성된 카드 한 장을 보류한다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t),queued=[];
+  env.PROBE_JOBS={async sendBatch(batch){queued.push(...batch);}};
+  const evening=Date.parse('2026-12-03T20:30:00+09:00');
+  let now=evening-65*60000;
+  t.mock.method(Date,'now',()=>now);
+  await env.DB.prepare('INSERT INTO briefing_clock VALUES(1,?)').bind(evening-12*3600000).run();
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author',0,'1',1)").run();
+  for(const [i,slot] of [evening,evening+12*3600000].entries()){
+    const day=new Date(slot).toISOString();
+    now=slot-65*60000;queued.length=0;await scheduleBriefings(env,now);
+    assert.ok(queued.every(job=>job.body.day!==day));
+    now=slot-3600000;queued.length=0;await scheduleBriefings(env,now);
+    assert.deepEqual(queued.filter(job=>job.body.day===day).map(job=>job.body.kind),['brief-account']);
+    await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(day,'author',JSON.stringify({...article,time:now})).run();
+    queued.length=0;now+=300000;await scheduleBriefings(env,now);
+    const send=queued.find(job=>job.body.day===day&&job.body.kind==='brief-send');
+    assert.equal(send.delaySeconds,55*60);
+    let retry;
+    const message={body:send.body,ack(){},retry(options){retry=options.delaySeconds;}};
+    await processBriefJob(message,env);
+    assert.equal(retry,55*60);assert.equal(state.posts,i);
+    now=slot;await processBriefJob(message,env);await processBriefJob(message,env);
+    assert.equal(state.posts,i+1);assert.equal(state.patches,0);
+  }
+});
+
+test('모델 장애 재시도는 계정 임대 만료와 제공자 대기 시각을 모두 지킨다',async t=>{
+  const env=await staging(t),queued=[];
+  env.GEMINI_API_KEY='fixture';env.PROBE_JOBS={async sendBatch(batch){queued.push(...batch);}};
+  let now=end,attempt=0,delay=0;
+  t.mock.method(Date,'now',()=>now);
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,'author',JSON.stringify([source])).run();
+  t.mock.method(globalThis,'fetch',async()=>{
+    attempt++;
+    if(attempt<3)return new Response(null,{status:503,headers:{'Retry-After':attempt===1?'0':'180'}});
+    return Response.json({candidates:[{content:{parts:[{text:'{"id":"0"}'}]}}]});
+  });
+  const message={body:{kind:'brief-account',author:'author',day:edition},attempts:1,ack(){},retry(options){delay=options.delaySeconds;}};
+  await processBriefJob(message,env);assert.equal(delay,120);
+  now+=delay*1000;await processBriefJob(message,env);assert.equal(delay,180);
+  now+=delay*1000;await processBriefJob(message,env);
+  assert.equal(attempt,3);assert.equal((await env.DB.prepare('SELECT result FROM news_editions').first()).result,'null');
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{
