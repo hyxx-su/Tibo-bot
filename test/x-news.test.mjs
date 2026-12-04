@@ -75,8 +75,12 @@ test('구독 계정을 정규화하고 Tibo 중복·잘못된 주소·상한 초
   const accounts=['poteto','elonmusk','theo','bcherny','officiallogank','sama','openai','claudeai','geminiapp'];
   assert.deepEqual(briefingAccounts(),accounts);
   assert.deepEqual(briefingAccounts(accounts.map(a=>'@'+a).join(' ')),accounts);
+  t.mock.method(Date,'now',()=>Date.UTC(2026,11,4,3,30));
+  assert.deepEqual(briefingAccounts(),[...accounts,'alibaba_qwen','op7418']);
+  const longest=Array.from({length:11},(_,i)=>('account'+i).padEnd(15,'x'));
+  assert.deepEqual(briefingAccounts(longest.map(a=>'@'+a).join(', ')),longest);
   assert.deepEqual(briefingAccounts('@ONE, one @two'),['one','two']);
-  for(const bad of ['','x.com/path','thsottiaux',Array.from({length:10},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
+  for(const bad of ['','x.com/path','thsottiaux',Array.from({length:12},(_,i)=>'x'+i).join(',')])assert.equal(briefingAccounts(bad),null);
 });
 
 test('기본 계정 변경을 적용할 때 과거 회차와 사용자가 저장한 계정 목록을 보존한다',async t=>{
@@ -86,8 +90,10 @@ test('기본 계정 변경을 적용할 때 과거 회차와 사용자가 저장
   const previous='poteto,elonmusk,theo,bcherny,officiallogank';
   const updated=previous+',sama';
   const official=updated+',openai,claudeai,geminiapp';
+  const chinaCutoff=Date.parse('2026-12-04T12:30:00+09:00');
+  const chineseNews=official+',alibaba_qwen,op7418';
   await env.DB.prepare("INSERT INTO guild_settings(guild_id,channel_id) VALUES('1','3')").run();
-  for(const [guild,accounts,when] of [['2',previous,cutoff-1000],['4','custom,another',cutoff-1000],['5',previous,cutoff],['6',updated,officialCutoff-1],['7',updated,officialCutoff]]){
+  for(const [guild,accounts,when] of [['2',previous,cutoff-1000],['4','custom,another',cutoff-1000],['5',previous,cutoff],['6',updated,officialCutoff-1],['7',updated,officialCutoff],['8',official,chinaCutoff-1],['9',official,chinaCutoff]]){
     await env.DB.prepare("INSERT INTO news_subscriptions VALUES(?,'3',?,?,'1',1)").bind(guild,accounts,when).run();
   }
   for(const guild of ['1','2']){
@@ -101,6 +107,13 @@ test('기본 계정 변경을 적용할 때 과거 회차와 사용자가 저장
   assert.equal((await briefingRoute(env.DB,'4',officialCutoff)).accounts,'custom,another');
   assert.equal((await briefingRoute(env.DB,'5',officialCutoff)).accounts,previous);
   assert.equal((await briefingRoute(env.DB,'7',officialCutoff)).accounts,updated);
+  for(const guild of ['1','2','6','8']){
+    assert.equal((await briefingRoute(env.DB,guild,chinaCutoff-1)).accounts,official);
+    assert.equal((await briefingRoute(env.DB,guild,chinaCutoff)).accounts,chineseNews);
+  }
+  for(const [guild,custom] of [['4','custom,another'],['5',previous],['7',updated],['9',official]]){
+    assert.equal((await briefingRoute(env.DB,guild,chinaCutoff)).accounts,custom);
+  }
 });
 
 test('채널과 수신 여부만 변경하면 전환된 기본 계정과 명시적으로 저장한 목록을 보존한다',async t=>{
