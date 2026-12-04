@@ -441,10 +441,125 @@ test('모델 장애 재시도는 계정 임대 만료와 제공자 대기 시각
     return Response.json({candidates:[{content:{parts:[{text:'{"id":"0"}'}]}}]});
   });
   const message={body:{kind:'brief-account',author:'author',day:edition},attempts:1,ack(){},retry(options){delay=options.delaySeconds;}};
-  await processBriefJob(message,env);assert.equal(delay,120);
+  await processBriefJob(message,env);assert.equal(delay,300);
   now+=delay*1000;await processBriefJob(message,env);assert.equal(delay,180);
   now+=delay*1000;await processBriefJob(message,env);
   assert.equal(attempt,3);assert.equal((await env.DB.prepare('SELECT result FROM news_editions').first()).result,'null');
+});
+
+test('429·503은 유효한 헤더와 Google RetryInfo 중 긴 시간을 적용하고 힌트가 없으면 상태별로 대기한다',async t=>{
+  const env=await staging(t);
+  env.GEMINI_API_KEY='fixture';
+  t.mock.method(Date,'now',()=>end);
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  let failure;
+  t.mock.method(globalThis,'fetch',async()=>failure);
+  const httpDate=new Date(end+720000).toUTCString();
+  for(const [index,[status,header,rpc,expected]] of [
+    [429,'180',null,180],[503,httpDate,null,720],
+    [429,httpDate,'900.1s',901],[503,'800','600s',800],[503,null,'420s',420],
+    [429,null,null,900],[503,null,null,300],
+    [429,'9'.repeat(350),'480s',480],[429,null,'691200s',7*86400],
+  ].entries()){
+    const author='author'+index;
+    await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)')
+      .bind(edition,author,JSON.stringify([{...source,author}])).run();
+    const details=rpc?[{'@type':'type.googleapis.com/google.rpc.RetryInfo',retryDelay:rpc}]:[];
+    failure=Response.json({error:{details}},{status,headers:header?{'Retry-After':header}:{}});
+    let delay;
+    await processBriefJob({body:{kind:'brief-account',day:edition,author},attempts:1,ack(){},
+      retry(options){delay=options.delaySeconds;}},env);
+    const held=await env.DB.prepare('SELECT lease_until FROM news_source_leases WHERE day=? AND author=?').bind(edition,author).first();
+    assert.equal(held.lease_until,end+expected*1000);
+    assert.equal(delay,expected<=86400?expected:undefined,`HTTP ${status}, Retry-After=${header}, RetryInfo=${rpc}`);
+  }
+});
+
+test('429 대기 중 Cron·중복 큐·Worker 재시작을 거쳐도 만료 후 한 번만 분석하고 발송한다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t),queue=[];
+  env.GEMINI_API_KEY='fixture';
+  env.PROBE_JOBS={async sendBatch(jobs){queue.push(...jobs);}};
+  const accounts=['author','other'];
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author,other',0,'1',1)").run();
+  for(const author of accounts){
+    await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)')
+      .bind(edition,author,JSON.stringify([{...source,author,text:'A new tool is ready.'}])).run();
+  }
+  let now=end;
+  t.mock.method(Date,'now',()=>now);
+  const calls={author:0,other:0},discord=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    if(new URL(url).hostname!=='generativelanguage.googleapis.com')return discord(url,init);
+    const request=JSON.parse(init.body);
+    const [{author,text}]=JSON.parse(request.contents[0].parts[0].text);
+    if(++calls[author]===1&&author==='author')return new Response(null,{status:429,headers:{'Retry-After':'900'}});
+    const result=author==='author'?{id:'1',title:'새 도구 공개',summary:'새 도구가 준비됐다고 밝혔어요.',evidence:text}:{id:'0'};
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]});
+  });
+  const callback={attempts:1,ack(){},retry(){}};
+  const run=(job,worker)=>processBriefJob({...job,...callback},worker);
+  await scheduleBriefings(env,now);
+  const first=queue.splice(0);
+  assert.deepEqual(first.map(job=>job.body.author).sort(),accounts);
+  const blocked=first.find(job=>job.body.author==='author');
+  for(const job of [blocked,first.find(job=>job.body.author==='other')])await run(job,env);
+  assert.deepEqual(calls,{author:1,other:1});assert.equal(state.posts,0);
+  // 새 모듈 인스턴스에서 기존 D1만 공유해 메모리 상태에 의존한 보호를 잡는다.
+  const restarted=await import('../src/briefing.js?retry-restart');
+  for(const minute of [5,10,15]){
+    now=end+minute*60000;
+    await restarted.scheduleBriefings(env,now);
+    const jobs=[...queue.splice(0),blocked,blocked];
+    await Promise.all(jobs.map(job=>restarted.processBriefJob({...job,...callback},env)));
+    assert.deepEqual(calls,{author:minute===15?2:1,other:1});
+  }
+  const sends=queue.splice(0).filter(job=>job.body.kind==='brief-send');
+  assert.equal(sends.length,1);
+  await run(sends[0],env);await run(sends[0],env);
+  assert.equal(state.posts,1);assert.equal(state.patches,0);
+});
+
+test('하루가 넘는 모델 대기는 큐 한도를 지키고 만료된 회차를 Cron으로 복구한다',async t=>{
+  const env=await staging(t),queue=[];
+  env.GEMINI_API_KEY='fixture';env.PROBE_JOBS={async sendBatch(jobs){queue.push(...jobs);}};
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author',0,'1',1)").run();
+  await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,'author',JSON.stringify([source])).run();
+  let now=end,calls=0;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.method(globalThis,'fetch',async()=>{
+    if(++calls===1)return new Response(null,{status:429,headers:{'Retry-After':'90000'}});
+    return Response.json({candidates:[{content:{parts:[{text:'{"id":"0"}'}]}}]});
+  });
+  async function run(job){
+    let settled=0;
+    await processBriefJob({...job,attempts:1,ack(){settled++;},retry(options){
+      assert.ok(options.delaySeconds<=86400,'Cloudflare Queues의 최대 대기 시간 초과');settled++;
+    }},env);
+    assert.equal(settled,1);
+  }
+  await scheduleBriefings(env,now);
+  const original=queue.find(job=>job.body.day===edition);
+  await run(original);
+  now=end+86400000;await run(original);assert.equal(calls,1);
+  now=end+90000000;queue.length=0;await scheduleBriefings(env,now);
+  const due=queue.find(job=>job.body.day===edition&&job.body.author==='author');
+  assert.ok(due);await run(due);await run(original);assert.equal(calls,2);
+  assert.equal((await env.DB.prepare('SELECT result FROM news_editions WHERE day=?').bind(edition).first()).result,'null');
+});
+
+test('이전 작업의 지연된 429 응답은 새 소유자의 계정 임대를 덮어쓰지 않는다',async t=>{
+  const env=await staging(t);env.GEMINI_API_KEY='fixture';
+  t.mock.method(Date,'now',()=>end);
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,'author',JSON.stringify([source])).run();
+  const newLease=end+600000;
+  t.mock.method(globalThis,'fetch',async()=>{
+    await env.DB.prepare('UPDATE news_source_leases SET lease_until=? WHERE day=? AND author=?').bind(newLease,edition,'author').run();
+    return new Response(null,{status:429,headers:{'Retry-After':'3600'}});
+  });
+  await processBriefJob({body:{kind:'brief-account',day:edition,author:'author'},attempts:1,ack(){},retry(){}},env);
+  const row=await env.DB.prepare('SELECT lease_until FROM news_source_leases WHERE day=? AND author=?').bind(edition,'author').first();
+  assert.equal(row.lease_until,newLease);
 });
 
 test('서명된 /채널에서 브리핑을 켜고 계정만 교체하며 상태를 비공개로 조회한다',async t=>{

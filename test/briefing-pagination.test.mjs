@@ -19,7 +19,7 @@ export default {async fetch(request,env){
   return Response.json(jobs);
 }};`;
 const modules=[{type:'ESModule',path:root+'pagination-fixture.mjs',contents:entry},
-  ...['briefing','collector','input','reset-time','news-webhook','discord-api'].map(name=>({type:'ESModule',path:root+name+'.js'}))];
+  ...['briefing','gemini-retry','collector','input','reset-time','news-webhook','discord-api'].map(name=>({type:'ESModule',path:root+name+'.js'}))];
 
 for(const loseContinuation of [false,true])test('6페이지 브리핑 수집: '+(loseContinuation?'후속 큐 유실 뒤 Cron 복구':'후속 큐로 수집 재개'),async t=>{
   const pages=[],analyses=[],deliveries=[];
