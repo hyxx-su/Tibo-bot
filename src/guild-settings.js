@@ -69,7 +69,7 @@ export async function configureGuild(env,job) {
   const now=Date.now();
   if(briefing){
     const accounts=briefingAccounts(job.accounts);
-    if(!accounts)return '공개 X 계정 1~9개를 쉼표로 구분해 주세요. Tibo는 별도 게시글 알림에서 관리해요.';
+    if(!accounts)return '공개 X 계정 1~11개를 쉼표로 구분해 주세요. Tibo는 별도 게시글 알림에서 관리해요.';
     if(channelId&&!(keepChannel&&!job.briefingToggle&&current?.enabled===0)){
       try{await findNewsHook(env,job.guildId,channelId,'X News');}
       catch(error){if(error.status===403)return '이 채널에서 봇에 웹후크 관리 권한을 허용한 뒤 다시 설정해 주세요.';throw error;}

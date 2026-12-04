@@ -5,9 +5,11 @@ import {webhookDelivery} from './news-webhook.js';
 
 const originalDefaults='poteto,elonmusk,theo,bcherny,officiallogank';
 const samaDefaults=originalDefaults+',sama';
-const defaultAccounts=samaDefaults+',openai,claudeai,geminiapp';
+const officialDefaults=samaDefaults+',openai,claudeai,geminiapp';
+const defaultAccounts=officialDefaults+',alibaba_qwen,op7418';
 const samaAddedAt=Date.UTC(2026,11,2,0);
 const officialAccountsAddedAt=Date.UTC(2026,11,3,3,30);
+const chinaAccountsAddedAt=Date.UTC(2026,11,4,3,30);
 const editionIntervalMs=12*3600000;
 // 한국시간 08:30과 20:30은 UTC 23:30과 11:30이다.
 const utcOffsetMs=(11*60+30)*60000;
@@ -44,13 +46,14 @@ function postTime(post) {
 function defaultAccountsAt(asOf) {
   if(asOf<samaAddedAt)return originalDefaults;
   if(asOf<officialAccountsAddedAt)return samaDefaults;
+  if(asOf<chinaAccountsAddedAt)return officialDefaults;
   return defaultAccounts;
 }
 
 export function briefingAccounts(value=defaultAccountsAt(Date.now())) {
-  if(typeof value!=='string'||value.length>180)return null;
+  if(typeof value!=='string'||value.length>200)return null;
   const accounts=[...new Set(value.trim().toLowerCase().split(/[\s,]+/).map(s=>s.replace(/^@/,'')))];
-  return accounts.length<=9 && accounts.every(s=>/^[a-z0-9_]{1,15}$/.test(s)&&s!=='thsottiaux')?accounts:null;
+  return accounts.length<=11 && accounts.every(s=>/^[a-z0-9_]{1,15}$/.test(s)&&s!=='thsottiaux')?accounts:null;
 }
 
 export function briefingCandidates(posts,author,end) {
@@ -123,7 +126,8 @@ export function briefingPayload(day,items) {
 // 같은 옛 기본 목록을 전환 이후에 직접 선택한 서버에는 새 계정을 덧붙이지 않는다.
 function effectiveAccountsSql(row,defaults) {
   return `CASE WHEN ${row}.accounts='${originalDefaults}' AND ${row}.configured_at<${samaAddedAt} THEN ${defaults}
-    WHEN ${row}.accounts='${samaDefaults}' AND ${row}.configured_at<${officialAccountsAddedAt} AND ${defaults}='${defaultAccounts}' THEN ${defaults}
+    WHEN ${row}.accounts='${samaDefaults}' AND ${row}.configured_at<${officialAccountsAddedAt} AND ${defaults} IN ('${officialDefaults}','${defaultAccounts}') THEN ${defaults}
+    WHEN ${row}.accounts='${officialDefaults}' AND ${row}.configured_at<${chinaAccountsAddedAt} AND ${defaults}='${defaultAccounts}' THEN ${defaults}
     ELSE ${row}.accounts END`;
 }
 
