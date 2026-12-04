@@ -1,6 +1,7 @@
 import {collectTimelinePage} from './collector.js';
 import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
+import {geminiRetryAfter} from './gemini-retry.js';
 import {webhookDelivery} from './news-webhook.js';
 
 const originalDefaults='poteto,elonmusk,theo,bcherny,officiallogank';
@@ -18,6 +19,8 @@ const preparationMs=3600000;
 const firstPreparedEdition=Date.UTC(2026,11,2,11,30);
 const firstHourAheadEdition=Date.UTC(2026,11,3,11,30);
 const recoveryMs=3600000;
+const maxQueueDelaySeconds=86400;
+const maxBriefRetrySeconds=7*86400;
 const dateFormat=new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'full'});
 
 function latestEdition(now) {
@@ -87,10 +90,10 @@ export async function selectBrief(env,author,posts) {
     }),
   });
   if(!response.ok){
-    await response.body?.cancel();
+    // 비정상적인 대기값으로 회차가 영구 보류되지 않게 한다. 큐의 하루 상한은 별도로 적용한다.
     const error=new Error('Briefing analysis unavailable');
     error.code='model_http';error.status=response.status;
-    error.retryAfter=Math.min(86400,Math.max(0,Number(response.headers.get('Retry-After'))||0));
+    error.retryAfter=await geminiRetryAfter(response,maxBriefRetrySeconds);
     throw error;
   }
   const data=JSON.parse(await readLimitedText(response,65536));
@@ -180,11 +183,15 @@ async function scheduleEdition(env,day,now) {
     return;
   }
   const accounts=new Set(routes.flatMap(row=>row.accounts.split(',')));
-  const {results:ready}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
-  for(const row of ready)accounts.delete(row.author);
+  const {results:states}=await env.DB.prepare(`SELECT author,1 AS ready FROM news_editions WHERE day=?1
+    UNION ALL SELECT author,0 AS ready FROM news_source_leases WHERE day=?1 AND lease_until>?2`).bind(day,now).all();
+  const prepared=new Set();
+  for(const row of states){
+    accounts.delete(row.author);
+    if(row.ready)prepared.add(row.author);
+  }
   const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
   // 늦은 회차도 마지막 계정 완료 시 깨어나므로 미완료 구독에는 발송 작업이 필요 없다.
-  const prepared=new Set(ready.map(row=>row.author));
   const sendRoutes=routes.filter(row=>row.accounts.split(',').every(a=>prepared.has(a)));
   const delaySeconds=secondsUntil(end);
   jobs.push(...sendRoutes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds})));
@@ -335,9 +342,19 @@ export async function processBriefJob(message,env) {
     const mirrorStatus=/^Post source unavailable: (\d{3})$/.exec(error.message);
     const errors={'Unsupported briefing summary':'evidence','Briefing lost attribution scope':'attribution'};
     const reason=errors[error.message]??(mirrorStatus?'source_http':error.code==='model_http'?'model_http':'external_or_storage');
-    console.log(JSON.stringify({event:'briefing-retry',kind,reason,status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null)}));
-    // 임대가 살아 있을 때 재시도하면 claim 없이 끝나므로, 실제 재획득할 수 있는 시각을 지정한다.
-    if(message.attempts<3)message.retry({delaySeconds:Math.max(60,secondsUntil(accountLeaseUntil),error.retryAfter??0)});else message.ack();
+    let delaySeconds=Math.max(60,secondsUntil(accountLeaseUntil),error.retryAfter??0);
+    if(kind==='brief-account'&&error.code==='model_http'&&(error.status===429||error.status===503)){
+      const fallback=error.status===429?900:300;
+      const retryAt=Math.max(accountLeaseUntil,Date.now()+(error.retryAfter||fallback)*1000);
+      // 큐와 Cron은 같은 임대를 확인한다. 늦게 돌아온 응답이 새 소유자의 만료 시각을 변경하지 않도록 한다.
+      const saved=await env.DB.prepare('UPDATE news_source_leases SET lease_until=? WHERE day=? AND author=? AND lease_until=?')
+        .bind(retryAt,day,author,accountLeaseUntil).run();
+      if(!saved.meta.changes){message.ack();return true;}
+      delaySeconds=secondsUntil(retryAt);
+    }
+    console.log(JSON.stringify({event:'briefing-retry',kind,reason,status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null),delaySeconds}));
+    // 긴 대기나 큐 재시도 소진 후에도 Cron이 미완료 계정을 다시 맡는다.
+    if(message.attempts<3&&delaySeconds<=maxQueueDelaySeconds)message.retry({delaySeconds});else message.ack();
   }
   return true;
 }

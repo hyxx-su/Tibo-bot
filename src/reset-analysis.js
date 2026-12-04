@@ -1,5 +1,7 @@
 import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp,parseResetTime,formatKoreanTime} from './reset-time.js';
+import {geminiRetryAfter} from './gemini-retry.js';
+export {parseRetryAfter} from './gemini-retry.js';
 
 const resetTypes=['regular','banked','unknown'];
 const statuses=['scheduled','in_progress','completed','mentioned','unrelated'];
@@ -284,31 +286,11 @@ const validationCodes=new Map([
   ['Reset evidence missing','analysis_evidence'],['Current post evidence missing','analysis_current_evidence'],
 ]);
 function analysisError(code,message,fields={}) {return Object.assign(new Error(message),{code,...fields});}
-export function parseRetryAfter(value,now=Date.now(),maxSeconds=86400) {
-  if(!value)return 0;
-  const seconds=/^\d+(?:\.\d+)?$/.test(value)?Number(value):(Date.parse(value)-now)/1000;
-  return Number.isFinite(seconds)?Math.min(maxSeconds,Math.max(0,Math.ceil(seconds))):0;
-}
 async function analysisHttpError(response) {
   const status=response.status;
   // 7일 복구 기간보다 긴 지시는 정책에서 종료할 수 있도록 하루로 잘라내지 않는다.
   const maxSeconds=status===429?7*86400+1:86400;
-  let retryAfter=parseRetryAfter(response.headers.get('retry-after'),Date.now(),maxSeconds);
-  if(status===429){
-    try{
-      const payload=JSON.parse(await readLimitedText(response,16384));
-      const details=payload?.error?.details;
-      for(const detail of Array.isArray(details)?details:[]){
-        if(detail?.['@type']!=='type.googleapis.com/google.rpc.RetryInfo')continue;
-        const duration=/^(\d+(?:\.\d{1,9})?)s$/.exec(detail.retryDelay);
-        if(duration)retryAfter=Math.max(retryAfter,parseRetryAfter(duration[1],Date.now(),maxSeconds));
-      }
-    }catch{
-      // 힌트가 없어도 원래 429 상태와 유효한 헤더는 유지한다.
-    }
-  }else{
-    await response.body?.cancel();
-  }
+  const retryAfter=await geminiRetryAfter(response,maxSeconds);
   return analysisError('analysis_http_'+status,'Reset analysis HTTP '+status,{
     retryAfter,permanent:status>=400&&status<500&&![408,429].includes(status),
   });
