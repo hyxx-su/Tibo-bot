@@ -32,6 +32,25 @@ function selectAnalysisPrompt(prompt,post,reviewCode) {
 const attributionErrors=new Set(['analysis_evidence','analysis_type_evidence','analysis_current_evidence']);
 const resetTopic=/\b(?:resets?|resetting|banked|quotas?|usage|allowances?|limits?)\b|초기화|리셋|사용량|한도/i;
 
+export function literalReplyAnalysis(post) {
+  if(typeof post.text!=='string')return null;
+  const text=post.text.trim();
+  const punctuation=/^[?？]{1,8}$/.test(text);
+  if(!punctuation&&!/^(?:hi|hello)[!.]{0,3}$/i.test(text))return null;
+  const context=post.context??[];
+  if(punctuation&&context.some(source=>resetTopic.test(source.text??'')))return null;
+  const parents=context.filter(source=>source.relation==='thread');
+  const author=parents.length===1&&/^[a-z0-9_]{1,15}$/i.test(parents[0].author??'')?parents[0].author:null;
+  const words='“'+text+'”라고 ';
+  let title='인사를 건넨 Tibo',summary=(author?'@'+author+'에게 ':'')+words+'인사했어요.';
+  if(punctuation){
+    title=parents.length?'물음표로 답한 Tibo':'물음표를 남긴 Tibo';
+    summary=author?'@'+author+'의 글에 '+words+'답했어요.':words+'남겼어요.';
+  }
+  return {status:'unrelated',reset_type:'unknown',title_ko:title,title_evidence:[text],summary_ko:summary,
+    bullets:[summary],bullet_evidence:[text],metrics:{analysis_ms:0,calls:0,review:false,summary_review:false}};
+}
+
 function analysisModel(env) {
   if(!env.GEMINI_API_KEY)throw analysisError('analysis_configuration','Gemini secret missing',{permanent:true});
   const model=env.RESET_ANALYSIS_MODEL??'gemini-3.1-flash-lite';
@@ -52,7 +71,7 @@ Input id/author/date/text identifies the current post. Optional context contains
 
 KOREAN EDITING
 - title_ko: <=60 characters; concrete main subject and action/utterance, reflecting the whole current post, not a reset-only label. Preserve original product names and numbers; do not expand abbreviations without evidence. Codex is a product name (Codex/코덱스), never generic code (코드). Translate short reactions directly. No links, Markdown or mentions.
-- summary_items: each {text,evidence}; 1 item for short replies; 2-4 only when there are distinct facts. Each text <=180 characters. Put the main fact first. Multi-fact product announcements need their main features, measurements and constraints, not only the final reset remark. Never pad to reach a count or repeat a fact. For a reply, translate what Tibo actually says and include only the parent fact needed to understand it, explicitly attributing that fact to its author. An unexplained word can remain untranslated; do not invent its meaning.
+- summary_items: each {text,evidence}; 1 item for short replies; 2-4 only when there are distinct facts. Each text <=180 characters. Put the main fact first. Multi-fact product announcements need their main features, measurements and constraints, not only the final reset remark. Never pad to reach a count or repeat a fact. In a reply, preserve and lead with what Tibo actually said in BOTH title and bullet. A bare question mark is a question mark, even after a detailed parent question. 'Huge!' means '대단하다!' or '큰 소식이다!', not a generic reaction label. Name the parent author only for context needed to understand the reply. An unexplained word can remain untranslated; do not invent its meaning.
 - Preserve who did what to whom, exclusions/negation, scope, tense and uncertainty in BOTH title and bullets. 'Not the model' must not become a request to improve the model. 'Might be' is possibility, not agreement or confirmation. 'Sounds like bliss' does not prove sarcasm or indifference. A future rollout is not a completed rollout. No unsupported colleague/friend/job/launch claims. An unannounced release date does not mean there is no internal release plan; a denial for tomorrow is not a denial for every future date.
 - Avoid empty labels such as '짧은 언급', '관련 내용 게시', '특정 버전이나 상태', '작성자가 글을 게시했다', '초기화와 무관한 일상적인 메시지'. Slogans ending in 'forever' should be translated literally (영원히/영원하다), not turned into preference, plans or a promise to use/maintain a product forever. For a short slogan, the title is the translated slogan itself; do not append 언급/게시/의견. Convey the actual meaning instead. Idioms can be translated when unambiguous; otherwise retain uncertainty. When actually present: That tracks = 말이 되네/타당하네 (agreement, not tracking); Exactly = 바로 그거야; Lore accurate character = 원래 설정에 충실한 캐릭터. Explain lore as 설정/세계관 rather than opaque 로어. Applied to a real person it refers to their familiar persona; never invent which unseen action fits it. No explanation of reset classification in ordinary summaries.
 - title_evidence: 1-4 exact contiguous quotes supporting ALL title claims. Each summary item's evidence is an array of 1-4 exact contiguous quotes from supplied sources; keep negation/scope. If current and context posts are both needed, put their quotes in separate array items; never concatenate separate posts into one quote. A quoted phrase occurring somewhere is not sufficient: the Korean claim must actually FOLLOW from it and its source relationship. If context is needed to support a statement, attribute it, rather than borrowing another author's action. Empty text: title '이미지·미디어 게시글', one item noting attachment only; empty evidence allowed.
@@ -371,6 +390,8 @@ async function addReplyContext(env,post,result,options,onRequest,started) {
 }
 
 export async function analyzeReset(env,post,options={}) {
+  const literal=literalReplyAnalysis(post);
+  if(literal)return literal;
   const started=Date.now();let calls=0;
   const onRequest=()=>{calls++;};
   // 재검토 지시는 내부 오류 코드만 사용하며 외부 오류 본문·모델 출력은 프롬프트에 재주입하지 않는다.

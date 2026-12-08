@@ -2,7 +2,7 @@ export {sendNotification} from './notifications.js';
 import {seedLegacyGuild,pendingSetupJobs} from './guild-settings.js';
 import {queueDeliveries,queuePostNotification,pendingDeliveries,processDeliveryJob} from './deliveries.js';
 import {collectTimelinePage,compareTiboHead} from './collector.js';
-import {analyzeReset,resetNotification,postNotification} from './reset-analysis.js';
+import {analyzeReset,literalReplyAnalysis,resetNotification,postNotification} from './reset-analysis.js';
 import {acquirePoll,recordPage,pendingJobs,claimPost,advancePost,retryPost,analysisRetryPolicy,reserveAnalysis,deferAnalysis,resolveQuoteContext} from './watch-store.js';
 
 const log=data=>console.log(JSON.stringify({service:'tibo-bot',...data}));
@@ -94,12 +94,15 @@ async function processPostStage(env,job) {
         await dispatchPending(env);
       }
     }else if(row.phase==='analyze'){
-      const limit=Math.min(100,Math.max(1,Number(env.RESET_ANALYSIS_DAILY_LIMIT)||100));
-      if(!await reserveAnalysis(env.DB,Date.now(),limit)){
-        await queueDeliveries(env,row,`https://x.com/thsottiaux/status/${row.id}`,'link');
-        await deferAnalysis(env.DB,row,token,Date.now());await dispatchPending(env);log({event:'watch-analysis-budget'});return;
+      let analysis=literalReplyAnalysis(post);
+      if(!analysis){
+        const limit=Math.min(100,Math.max(1,Number(env.RESET_ANALYSIS_DAILY_LIMIT)||100));
+        if(!await reserveAnalysis(env.DB,Date.now(),limit)){
+          await queueDeliveries(env,row,`https://x.com/thsottiaux/status/${row.id}`,'link');
+          await deferAnalysis(env.DB,row,token,Date.now());await dispatchPending(env);log({event:'watch-analysis-budget'});return;
+        }
+        analysis=await analyzeReset(env,await resolveQuoteContext(env.DB,post),{reviewCode:row.last_error,reserveReview:()=>reserveAnalysis(env.DB,Date.now(),limit)});
       }
-      const analysis=await analyzeReset(env,await resolveQuoteContext(env.DB,post),{reviewCode:row.last_error,reserveReview:()=>reserveAnalysis(env.DB,Date.now(),limit)});
       next=analysis.status==='unrelated'?'link':'reset';
       await advancePost(env.DB,row,token,next,{analysis});
       log({event:'watch-analysis',postId:row.id,analysis_ms:analysis.metrics?.analysis_ms,review:analysis.metrics?.review,ai_calls:analysis.metrics?.calls,summary_review:analysis.metrics?.summary_review,inputTokens:analysis.usage?.promptTokenCount,outputTokens:analysis.usage?.candidatesTokenCount,thinkingTokens:analysis.usage?.thoughtsTokenCount,discovery_to_analysis_ms:Date.now()-row.discovered_at,status:analysis.status,timeResolved:Boolean(analysis.time),totalTokens:analysis.usage?.totalTokenCount});
