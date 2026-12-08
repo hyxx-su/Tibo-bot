@@ -212,6 +212,25 @@ test('타인의 구절을 근거로 선택하면 현재 글만 한 번 더 확�
   assert.deepEqual(requests.map(r=>r.map(({id,text,context})=>[id,text,Boolean(context)])),[[['1',current,true]],[['1',current,false]]]);
 });
 
+test('중국어로 반환된 기사도 원문 근거와 선택 ID를 유지한 채 한국어 표현만 한 번 교정한다',async t=>{
+  const sourceText='今天开放新的视频编辑工具。';
+  const posts=[{...source,id:'121',text:'Another update shipped.'},{...source,id:'122',text:sourceText}];
+  const requests=[];
+  t.mock.method(globalThis,'fetch',async(_,init)=>{
+    const body=JSON.parse(init.body);requests.push(body);
+    const result=requests.length===1
+      ?{id:'2',title:'新的视频编辑工具',summary:'作者发布了新的工具。',evidence:sourceText}
+      :{id:'2',title:'새 영상 편집 도구 공개',summary:'새 영상 편집 도구를 공개했어요.',evidence:sourceText};
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]});
+  });
+  const article=await selectBrief({GEMINI_API_KEY:'fixture'},'author',posts);
+  assert.equal(article.id,'122');assert.equal(article.title,'새 영상 편집 도구 공개');
+  assert.equal(requests.length,2);
+  assert.match(requests[0].systemInstruction.parts[0].text,/중국어와 영어 원문도 .*한글/);
+  assert.deepEqual(requests[1].generationConfig.responseSchema.properties.id.enum,['2']);
+  assert.deepEqual(JSON.parse(requests[1].contents[0].parts[0].text).map(post=>post.text),[sourceText]);
+});
+
 test('잘못된 원문 근거가 반복돼도 결과를 꾸미지 않고 30분 동안 중복 분석을 보류한다',async t=>{
   const env=await staging(t),queue=[];
   env.GEMINI_API_KEY='fixture';env.PROBE_JOBS={async sendBatch(batch){queue.push(...batch);}};
