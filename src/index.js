@@ -22,7 +22,7 @@ export default {
   async scheduled(controller,env) {
     // 매분 확인은 Cron에서 직접 실행한다. 분석·전송·페이지 재시도만 Queue에 보존한다.
     await Promise.all([
-      processWatchJob({body:{kind:'watch-poll'},attempts:1,ack(){}},env),
+      processWatchJob({body:{kind:'watch-poll',scheduledTime:controller.scheduledTime},attempts:1,ack(){}},env),
       processSiteResetJob({body:{kind:'site-reset-poll'},ack(){}},env),
       scheduleBriefings(env,controller.scheduledTime),maintainGateway(env),maintainBotProfile(env,controller.scheduledTime),
     ]);

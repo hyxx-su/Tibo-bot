@@ -240,7 +240,9 @@ async function collectEdition(env,day,author,end,lease) {
     // AI 분석과 마지막 저장 시간을 확보한 상태에서 연속 페이지를 읽는다.
     for(let i=0;i<4&&(i===0||Date.now()+60000<lease);i++){
       let page;
-      try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author,{allowQuoteOnly:true});}
+      try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author,{
+        allowQuoteOnly:true,ignoreIncompleteBefore:collectionCutoff(end-editionIntervalMs),
+      });}
       catch(error){
         if(cursor && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message))
           await env.DB.prepare('DELETE FROM briefing_source_pages WHERE day=? AND author=? AND '+owns).bind(day,author,...args).run();

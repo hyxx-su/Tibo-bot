@@ -1,4 +1,5 @@
 import {readLimitedText} from './input.js';
+import {publishedTimestamp} from './reset-time.js';
 const tibo='thsottiaux';
 
 function postReference(href) {
@@ -72,9 +73,10 @@ export async function parseTimeline(response) {
   return (await parseTimelinePage(response)).posts;
 }
 
-const timelineSources=['https://nitter.mie.foundation','https://nitter.tiekoetter.is'];
+const independentTimeline='https://teapawt.org';
+const timelineSources=['https://nitter.mie.foundation','https://nitter.tiekoetter.is',independentTimeline];
 
-async function readTimelineSource(baseUrl,cursor,author,allowQuoteOnly) {
+async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ignoreIncompleteBefore}={}) {
   const url=new URL(`/${author}/with_replies`,baseUrl);
   if(cursor)url.searchParams.set('cursor',cursor);
   const response=await fetch(url,{
@@ -83,27 +85,45 @@ async function readTimelineSource(baseUrl,cursor,author,allowQuoteOnly) {
   });
   if(!response.ok){await response.body?.cancel();throw new Error('Post source unavailable: '+response.status);}
   const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)),author);
-  const complete=page.posts.length>0&&page.posts.every(post=>{
+  const posts=[];
+  for(const post of page.posts){
     // 브리핑에서는 직접 인용만 한 정상 글이 같은 페이지의 다른 기사 수집을 막지 않게 한다.
     const directQuote=allowQuoteOnly&&post.context?.some(source=>source.relation==='quote'&&source.via===post.id&&source.text.trim());
-    return post.date&&(post.text.trim()||post.hasMedia||directQuote);
-  });
-  if(!complete)throw new Error('Post source returned no complete post');
-  return page;
+    if(post.date&&(post.text.trim()||post.hasMedia||directQuote)){
+      posts.push(post);continue;
+    }
+    const published=post.date&&Number.isFinite(ignoreIncompleteBefore)?publishedTimestamp(post):null;
+    // 분 단위로 표시된 글의 전체 분이 회차 범위 밖일 때만 빈 항목을 건너뛴다.
+    if(published===null||published+60000>ignoreIncompleteBefore)throw new Error('Post source returned no complete post');
+  }
+  if(!posts.length)throw new Error('Post source returned no complete post');
+  return {posts,nextCursor:page.nextCursor,source:baseUrl};
 }
 
-export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo,{allowQuoteOnly=false}={}) {
+export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo,options={}) {
   if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
   // 구 배포 설정으로 실행 중인 작업도 동일한 신규 경로를 사용한다.
   const preferred=baseUrl==='https://x.noodl3.net'?timelineSources[0]:baseUrl.replace(/\/$/,'');
   if(!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
-  try{
-    return await readTimelineSource(preferred,cursor,author,allowQuoteOnly);
-  }catch{
-    const fallback=timelineSources.find(source=>source!==preferred);
-    console.warn(JSON.stringify({event:'timeline-source-fallback',from:preferred,to:fallback}));
-    return readTimelineSource(fallback,cursor,author,allowQuoteOnly);
+  const sources=[preferred,...timelineSources.filter(source=>source!==preferred)];
+  for(const [index,source] of sources.entries()){
+    try{return await readTimelineSource(source,cursor,author,options);}
+    catch(error){
+      const fallback=sources[index+1];
+      if(!fallback)throw error;
+      console.warn(JSON.stringify({event:'timeline-source-fallback',from:source,to:fallback}));
+    }
   }
+}
+
+export async function compareTiboHead(page) {
+  if(page.source===independentTimeline)return [];
+  const visible=page.posts.filter(post=>!post.pinned);
+  const oldest=visible.reduce((min,post)=>min===null||BigInt(post.id)<min?BigInt(post.id):min,null);
+  const ids=new Set(visible.map(post=>post.id));
+  const alternative=await readTimelineSource(independentTimeline,null,tibo);
+  // 보조 경로의 첫 페이지만 비교한다. 주 경로의 페이지 커서와 기준점은 섞지 않는다.
+  return alternative.posts.filter(post=>!post.pinned&&BigInt(post.id)>=(oldest??0n)&&!ids.has(post.id));
 }
 
 export async function collectLatestPost(baseUrl) {

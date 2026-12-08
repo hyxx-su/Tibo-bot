@@ -1,7 +1,7 @@
 export {sendNotification} from './notifications.js';
 import {seedLegacyGuild,pendingSetupJobs} from './guild-settings.js';
 import {queueDeliveries,queuePostNotification,pendingDeliveries,processDeliveryJob} from './deliveries.js';
-import {collectTimelinePage} from './collector.js';
+import {collectTimelinePage,compareTiboHead} from './collector.js';
 import {analyzeReset,resetNotification,postNotification} from './reset-analysis.js';
 import {acquirePoll,recordPage,pendingJobs,claimPost,advancePost,retryPost,analysisRetryPolicy,reserveAnalysis,deferAnalysis,resolveQuoteContext} from './watch-store.js';
 
@@ -14,7 +14,7 @@ async function dispatchPending(env) {
   if(jobs.length)await env.PROBE_JOBS.sendBatch(jobs);
 }
 
-async function poll(env) {
+async function poll(env,job) {
   const token=crypto.randomUUID();
   if(!await acquirePoll(env.DB,Date.now(),token))return;
   try{
@@ -54,7 +54,18 @@ async function poll(env) {
         ]);
       }
       log({event:'watch-poll',baseline:result.baseline,added:result.added,more:Boolean(more)});
-      if(!more)break;
+      if(!more){
+        if(step===0&&!pending&&!result.baseline&&!result.added&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
+          let extra=[];
+          try{extra=await compareTiboHead(page);}
+          catch{log({event:'watch-head-check-failed'});}
+          if(extra.length){
+            const checked=await recordPage(env.DB,extra,Date.now(),false);
+            log({event:'watch-head-check',added:checked.added});
+          }
+        }
+        break;
+      }
     }
     await dispatchPending(env);
   }catch{
