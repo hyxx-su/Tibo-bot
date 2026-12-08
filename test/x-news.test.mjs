@@ -190,6 +190,48 @@ test('타인 글 ID·근거 없는 인용·제목에서 넓어진 주장 범위�
   }
 });
 
+test('뉴스가 없는 기호·인사·링크와 반응은 수집 저자와 관계없이 모델 호출 전에 제외한다',async t=>{
+  const fetch=t.mock.method(globalThis,'fetch',async()=>assert.fail('흔한 반응만 분석할 필요 없음'));
+  const rows=['♥️♥️','??','Hi','Nice!','https://example.com/article','@parent https://example.com/article'].map(text=>({...source,text,context:[{author:'parent',relation:'thread',text:'We released a distinct model.'}]}));
+  assert.equal(await selectBrief({},'author',rows),null);
+  assert.equal(fetch.mock.callCount(),0);
+});
+
+test('타인의 구절을 근거로 선택하면 현재 글만 한 번 더 확인해 올바른 원문 ID를 반환한다',async t=>{
+  const requests=[];
+  const current='The author made a concrete new tool available.';
+  const parent='A different author published a benchmark.';
+  const posts=[{...source,id:'122',text:'♥️',context:[{author:'someone',relation:'thread',text:parent}]},
+    {...source,id:'123',text:current,context:[{author:'someone',relation:'quote',text:parent}]}];
+  t.mock.method(globalThis,'fetch',async(_,options)=>{
+    requests.push(JSON.parse(JSON.parse(options.body).contents[0].parts[0].text));
+    const result={id:'1',title:'새 도구 제공',summary:'새 도구를 쓸 수 있게 했어요.',evidence:requests.length===1?parent:current};
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]});
+  });
+  assert.equal((await selectBrief({GEMINI_API_KEY:'fixture'},'author',posts)).id,'123');
+  assert.deepEqual(requests.map(r=>r.map(({id,text,context})=>[id,text,Boolean(context)])),[[['1',current,true]],[['1',current,false]]]);
+});
+
+test('잘못된 원문 근거가 반복돼도 결과를 꾸미지 않고 30분 동안 중복 분석을 보류한다',async t=>{
+  const env=await staging(t),queue=[];
+  env.GEMINI_API_KEY='fixture';env.PROBE_JOBS={async sendBatch(batch){queue.push(...batch);}};
+  let now=end;
+  t.mock.method(Date,'now',()=>now);
+  const parent={author:'someone',relation:'thread',text:'An unverified parent claim.'};
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author',0,'1',1)").run();
+  await env.DB.prepare('INSERT INTO briefing_source_pages VALUES(?,?,NULL,?)').bind(edition,'author',JSON.stringify([{...source,context:[parent]}])).run();
+  const model=t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{content:{parts:[{text:JSON.stringify({id:'1',title:'검증되지 않은 소식',summary:'원문 검증 실패 사례예요.',evidence:parent.text})}]}}]}));
+  await scheduleBriefings(env,now);
+  const job=queue.find(j=>j.body.author==='author');
+  let delay;
+  const run=()=>processBriefJob({...job,attempts:1,ack(){},retry(options){delay=options.delaySeconds;}},env);
+  await run();assert.equal(model.mock.callCount(),2);assert.equal(delay,1800);
+  queue.length=0;now+=5*60000;
+  await scheduleBriefings(env,now);await run();
+  assert.equal(model.mock.callCount(),2);assert.equal(queue.length,0);
+  assert.equal(await env.DB.prepare('SELECT result FROM news_editions').first(),null);
+});
+
 test('웹후크는 동시 생성과 재전달에도 하나이며 타인의 동명 웹후크를 사용하지 않는다',async t=>{
   const env=await staging(t),{hooks,state}=discordFixture(t);
   hooks.push({id:'40',type:1,user:{id:'7'},guild_id:'2',channel_id:'3',name:'Tibo',token:'fixture'});

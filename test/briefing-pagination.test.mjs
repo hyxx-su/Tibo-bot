@@ -31,7 +31,9 @@ for(const loseContinuation of [false,true])test('6페이지 브리핑 수집: '+
         const page=Number(url.searchParams.get('cursor')??1);pages.push(page);
         const date=new Date(start-page*60000).toISOString(),id=String(1000-page);
         const more=page<6?'<div class="show-more"><a href="?cursor='+(page+1)+'">More</a></div>':'';
-        return new Response('<div class="timeline-item" data-username="desk"><a class="tweet-link" href="/desk/status/'+id+'"></a><div class="tweet-body"><div class="tweet-header"><span class="tweet-date"><a title="'+date+'"></a></span></div><div class="tweet-content">Fixture update '+page+'</div></div></div>'+more);
+        const item=(id,date,text,pinned='')=>'<div class="timeline-item" data-username="desk"><a class="tweet-link" href="/desk/status/'+id+'"></a><div class="tweet-body">'+pinned+'<div class="tweet-header"><span class="tweet-date"><a title="'+date+'"></a></span></div><div class="tweet-content">'+text+'</div></div></div>';
+        const pin=page===1?item('1',new Date(start-24*3600000).toISOString(),'','<div class="pinned"></div>'):'';
+        return new Response(pin+item(id,date,'Fixture update '+page)+more);
       }
       if(url.hostname==='generativelanguage.googleapis.com'){
         const body=await request.json();analyses.push(JSON.parse(body.contents[0].parts[0].text).map(p=>p.text));

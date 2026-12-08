@@ -1,29 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {fileURLToPath} from 'node:url';
 import {Miniflare,Log,LogLevel} from 'miniflare';
 import {timelineHtml,latestId} from './fixtures/timeline.mjs';
 
-const inputImplementation=(await readFile(new URL('../src/input.js',import.meta.url),'utf8')).replaceAll('export ','');
-const implementation=inputImplementation+(await readFile(new URL('../src/collector.js',import.meta.url),'utf8')).replace("import {readLimitedText} from './input.js';",'').replaceAll('export async function','async function');
+const root=fileURLToPath(new URL('../src/',import.meta.url));
+const entry=`import {parseTimeline,collectTimelinePage,collectLatestPost} from './collector.js';
+export default {async fetch(request){try{
+  const params=new URL(request.url).searchParams;
+  const mode=params.get('mode');
+  if(mode==='parse')return Response.json(await parseTimeline(await fetch('https://fixture.test/')));
+  if(mode==='page')return Response.json(await collectTimelinePage(undefined,'page+2',params.get('author'),{
+    allowQuoteOnly:params.has('briefing'),ignoreIncompleteBefore:Date.parse(params.get('since')),
+  }));
+  return Response.json(await collectLatestPost(params.get('base')??undefined));
+}catch(error){return Response.json({error:error.message},{status:503});}}};`;
 let scenario='normal';
 let customHtml='';
 let outboundCalls=0;
 const urls=[];
 const mf=new Miniflare({
-  modules:true,compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),
-  script:implementation+`\nexport default {async fetch(request){try{
-    const url=new URL(request.url);
-    if(url.searchParams.get('mode')==='parse')return Response.json(await parseTimeline(await fetch('https://fixture.test/')));
-    if(url.searchParams.get('mode')==='page')return Response.json(await collectTimelinePage(undefined,'page+2',url.searchParams.get('author'),{allowQuoteOnly:url.searchParams.has('briefing')}));
-    return Response.json(await collectLatestPost(url.searchParams.get('base')??undefined));
-  }catch(error){return Response.json({error:error.message},{status:503});}}};`,
+  modulesRoot:root,compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),
+  modules:[{type:'ESModule',path:root+'collector-fixture.mjs',contents:entry},
+    ...['collector','input','reset-time'].map(name=>({type:'ESModule',path:root+name+'.js'}))],
   outboundService:async(request)=>{
     const url=new URL(request.url);urls.push(url);
     if(scenario.startsWith('fallback-')&&url.hostname==='nitter.mie.foundation'){
       if(scenario==='fallback-empty')return new Response('<html>maintenance</html>');
       return new Response(null,{status:421});
     }
+    if(scenario==='third-source'&&url.hostname!=='teapawt.org')return new Response(null,{status:503});
     outboundCalls++;
     if(scenario==='custom')return new Response(customHtml);
     if(scenario==='oversized')return new Response('x'.repeat(2*1024*1024+1));
@@ -62,6 +68,23 @@ try{
     assert.equal((await response.json()).posts[0].id,latestId);
     assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation','nitter.tiekoetter.is']);
     assert.ok(urls.every(u=>u.pathname==='/thsottiaux/with_replies'&&u.searchParams.get('cursor')==='page+2'));
+  });
+  await test('기존 두 경로가 실패해도 허용 목록의 세 번째 수집원을 확인한다',async()=>{
+    scenario='third-source';urls.length=0;
+    assert.equal((await (await mf.dispatchFetch('http://test/')).json()).id,latestId);
+    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation','nitter.tiekoetter.is','teapawt.org']);
+  });
+  await test('브리핑 대상 기간 밖임을 확인한 빈 글만 제외하고 현재 회차와 날짜 미상 글은 검증한다',async()=>{
+    scenario='custom';
+    const item=(id,date,body)=>'<div class="timeline-item" data-username="thsottiaux"><a class="tweet-link" href="/thsottiaux/status/'+id+'"></a><div class="tweet-body"><div class="tweet-header"><span class="tweet-date"><a title="'+date+'"></a></span></div><div class="tweet-content">'+body+'</div></div></div>';
+    const view=()=>mf.dispatchFetch('http://test/?mode=page&author=thsottiaux&briefing&since=2026-12-02T07%3A00%3A00Z');
+    const news=item('20','Dec 2, 2026 · 8:01 AM UTC','New verified post');
+    customHtml=item('1','Dec 2, 2026 · 6:59 AM UTC','')+news;
+    assert.deepEqual((await (await view()).json()).posts.map(p=>p.id),['20']);
+    for(const date of ['', 'Dec 2, 2026 · 7:00 AM UTC','Dec 2, 2026 · 7:58 AM UTC']){
+      customHtml=item('2',date,'')+news;
+      assert.equal((await view()).status,503);
+    }
   });
   await test('구 설정도 새 기본 경로를 한 번만 조회한다',async()=>{
     scenario='normal';urls.length=0;

@@ -7,6 +7,7 @@ import {scheduleWatch} from '../src/watcher.js';
 let posts=[{id:'100',text:'기존 합성 게시글'}];
 let nextPage=null;
 let recoveryPages=null;
+let alternativePosts=null;
 let sourceStatus=200;
 let discordStatus=200;
 let aiStatus=200;
@@ -21,8 +22,9 @@ const mf=new Miniflare({
   d1Databases:['DB'],queueProducers:{PROBE_JOBS:'watch-fixture'},queueConsumers:{'watch-fixture':{maxBatchSize:1,maxBatchTimeout:0,maxRetries:2,retryDelay:0}},
   outboundService:async request=>{
     const url=new URL(request.url);
-    if(['nitter.mie.foundation','nitter.tiekoetter.is'].includes(url.hostname)){
-      calls.push({kind:'source',cursor:url.searchParams.get('cursor')});
+    if(['nitter.mie.foundation','nitter.tiekoetter.is','teapawt.org'].includes(url.hostname)){
+      calls.push({kind:'source',host:url.hostname,cursor:url.searchParams.get('cursor')});
+      if(url.hostname==='teapawt.org'&&alternativePosts)return new Response(html(alternativePosts,false));
       if(recoveryPages){
         const key=url.searchParams.get('cursor')??'first',item=recoveryPages.get(key);
         if(!item)return new Response(null,{status:503});
@@ -186,5 +188,28 @@ try{
     for(const id of ['301','302','303','304','305']){
       await waitFor(async()=>await settled(id));assert.equal(calls.filter(c=>c.kind==='discord'&&c.body.nonce==='l'+id&&c.status===200).length,1);
     }
+  });
+  await test('새 글 없는 지정 시각에만 독립 수집원에서 빠진 답글을 찾아 모델 없이 한 번씩 발송한다',async()=>{
+    recoveryPages=null;nextPage=null;sourceStatus=200;aiStatus=429;
+    posts=[{id:'305',text:'Already reached'},{id:'304',text:'Older'}];
+    alternativePosts=[{id:'307',text:'Hi'},{id:'306',text:'?'},...posts,{id:'299',text:'Old snapshot'}];
+    const apiCalls=()=>calls.filter(c=>c.kind==='ai').length;
+    const headChecks=()=>calls.filter(c=>c.kind==='source'&&c.host==='teapawt.org').length;
+    const reservations=()=>db.prepare('SELECT sum(calls) AS n FROM analysis_budget').first('n');
+    const sourceCalls=()=>calls.filter(c=>c.kind==='source').length;
+    const before={api:apiCalls(),head:headChecks(),source:sourceCalls(),budget:await reservations()};
+    await queue.send({kind:'watch-poll',scheduledTime:Date.UTC(2026,11,8,8,4)});
+    await waitFor(()=>sourceCalls()===before.source+1);await waitPoll();
+    assert.equal(headChecks(),before.head);assert.equal(await row('306'),null);
+    const probe={kind:'watch-poll',scheduledTime:Date.UTC(2026,11,8,8,5)};
+    await queue.send(probe);await waitFor(async()=>await settled('306')&&await settled('307'));await waitPoll();
+    assert.equal(headChecks(),before.head+1);assert.equal(apiCalls(),before.api);assert.equal(await reservations(),before.budget);
+    assert.equal((await db.prepare('SELECT high_water_id FROM watch_state WHERE id=1').first()).high_water_id,'305');
+    assert.equal(await row('299'),null);
+    assert.match(calls.find(c=>c.kind==='discord'&&c.body.nonce==='l306').body.content,/“\?”라고 남겼어요/);
+    assert.match(calls.find(c=>c.kind==='discord'&&c.body.nonce==='l307').body.content,/“Hi”라고 인사했어요/);
+    await queue.send(probe);await waitFor(()=>headChecks()===before.head+2);await waitPoll();
+    assert.equal(calls.filter(c=>c.kind==='discord'&&['l306','l307'].includes(c.body.nonce)).length,2);
+    assert.equal(await reservations(),before.budget);
   });
 }finally{await mf.dispose();}
