@@ -29,7 +29,6 @@ const mf=new Miniflare({
       if(scenario==='fallback-empty')return new Response('<html>maintenance</html>');
       return new Response(null,{status:421});
     }
-    if(scenario==='third-source'&&url.hostname!=='teapawt.org')return new Response(null,{status:503});
     outboundCalls++;
     if(scenario==='custom')return new Response(customHtml);
     if(scenario==='oversized')return new Response('x'.repeat(2*1024*1024+1));
@@ -66,13 +65,13 @@ try{
     scenario='fallback-'+failure;urls.length=0;
     const response=await mf.dispatchFetch('http://test/?mode=page&author=thsottiaux');
     assert.equal((await response.json()).posts[0].id,latestId);
-    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation','nitter.tiekoetter.is']);
+    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation','teapawt.org']);
     assert.ok(urls.every(u=>u.pathname==='/thsottiaux/with_replies'&&u.searchParams.get('cursor')==='page+2'));
   });
-  await test('기존 두 경로가 실패해도 허용 목록의 세 번째 수집원을 확인한다',async()=>{
-    scenario='third-source';urls.length=0;
-    assert.equal((await (await mf.dispatchFetch('http://test/')).json()).id,latestId);
-    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation','nitter.tiekoetter.is','teapawt.org']);
+  await test('프로필 조회를 중단한 미러를 설정했어도 실제 목록 제공 경로만 요청한다',async()=>{
+    scenario='normal';urls.length=0;
+    assert.equal((await (await mf.dispatchFetch('http://test/?base=https://nitter.tiekoetter.is')).json()).id,latestId);
+    assert.deepEqual(urls.map(u=>u.hostname),['nitter.mie.foundation']);
   });
   await test('브리핑 대상 기간 밖임을 확인한 빈 글만 제외하고 현재 회차와 날짜 미상 글은 검증한다',async()=>{
     scenario='custom';

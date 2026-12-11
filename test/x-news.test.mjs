@@ -775,3 +775,20 @@ test('POST 직전 재시작한 빈 예약은 이력에 발송이 없음을 확�
   const id=await webhookDelivery(env,delivery);
   assert.equal(await webhookDelivery(env,delivery),id);assert.equal(state.posts,1);
 });
+
+test('목록 수집 제한은 가장 긴 대기 시간을 지키며 재시도 중 빈 결과로 확정하지 않는다',async t=>{
+  const env=await staging(t);
+  t.mock.method(Date,'now',()=>end);
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  let calls=0,delay;
+  t.mock.method(globalThis,'fetch',async()=>{
+    calls++;
+    return new Response('',{status:429,headers:{'Retry-After':calls===1?'720':'60'}});
+  });
+  const job={body:{kind:'brief-account',day:edition,author:'author'},attempts:1,ack(){},retry(options){delay=options.delaySeconds;}};
+  await processBriefJob(job,env);
+  assert.ok(delay>=720&&delay<780);
+  await processBriefJob(job,env);
+  assert.equal(calls,2);
+  assert.equal(await env.DB.prepare('SELECT 1 FROM news_editions').first(),null);
+});

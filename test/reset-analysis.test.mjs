@@ -118,3 +118,16 @@ await test('PST 저녁의 tomorrow before 10am은 UTC 날짜가 아닌 PST 다�
   const time=parseResetTime('tomorrow before 10am PST',Date.parse('2026-10-23T04:48:00Z'));
   assert.equal(formatKoreanTime(time.timestamp),'2026-10-24 03:00 (한국시간, KST)');
 });
+
+test('같은 글에서 현지 날짜와 오늘이 명시된 경우에만 날짜 없는 기한을 보완한다',()=>{
+  const date=Date.parse('2026-12-11T21:00:00Z');
+  const expr='by 8pm PST',body="The event is today. It's December 11. Reset lands by 8pm PST.";
+  const time=parseResetTime(expr,date,body);
+  assert.equal(time.relation,'deadline');
+  assert.equal(formatKoreanTime(time.timestamp),'2026-12-12 13:00 (한국시간, KST)');
+  for(const text of ['Reset lands by 8pm PST.',body.replace('11','12'),body.replace('today','tomorrow'),
+    body.replace('today','later'),body+' December 12.',body.replace('8pm','9pm'),body+' Next week.']){
+    assert.equal(parseResetTime(expr,date,text),null);
+  }
+  assert.equal(parseResetTime(expr,Date.parse('2026-12-12T05:00:00Z'),body),null);
+});
