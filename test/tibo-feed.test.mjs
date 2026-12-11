@@ -69,3 +69,18 @@ test('기본 목록 전체 장애에도 빠진 글을 한 번만 저장하고 �
   const state=await db.prepare('SELECT * FROM watch_state').first();
   assert.equal(state.high_water_id,snow(2));assert.equal(state.last_error,'poll_failed');
 });
+
+test('보조 목록 중 하나가 끊겨도 예정 원문의 ID를 찾고 잘못된 출처와 중복은 제외한다',async t=>{
+  const scheduled={id,announced_at:item.at,source:{type:'x_post',author:'thsottiaux',url}};
+  const status={meta:{api_version:'v1',generated_at:stamp(0)},data:{scheduled_reset:scheduled,latest_reset:scheduled}};
+  let available=false;
+  t.mock.method(globalThis,'fetch',async u=>{
+    if(u==='https://codex-resets.com/api/v1/status')return Response.json(status);
+    return available?Response.json(feed):new Response(null,{status:429});
+  });
+  assert.deepEqual(await tiboFeedIds(now),[id]);
+  available=true;assert.deepEqual(await tiboFeedIds(now),[id]);
+  available=false;scheduled.source.type='observed';assert.deepEqual(await tiboFeedIds(now),[]);
+  scheduled.source.type='x_post';scheduled.source.author='other';assert.deepEqual(await tiboFeedIds(now),[]);
+  status.meta.generated_at=stamp(20);await assert.rejects(tiboFeedIds(now));
+});
