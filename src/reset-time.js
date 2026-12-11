@@ -28,7 +28,7 @@ export function publishedTimestamp(post) {
   return Number.isFinite(parsed)?parsed:null;
 }
 
-export function parseResetTime(expression,publishedAt) {
+export function parseResetTime(expression,publishedAt,sourceText='') {
   if(typeof expression!=='string'||!expression.trim()||!Number.isFinite(publishedAt))return null;
   const text=expression.trim();
   const midnight=text.match(/^(by|before|at)\s+midnight\s+(UTC|GMT|KST|PST|PDT|PT|EST|EDT|ET)[.!]?$/i);
@@ -66,7 +66,8 @@ export function parseResetTime(expression,publishedAt) {
   const sourceDay=typeof zone==='number'?partsAt(publishedAt+zone*60000,'UTC'):partsAt(publishedAt,zone);
   let year=sourceDay.year,month,day;
   const calendar=text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
-  const named=text.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/i);
+  const namedDate=/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/i;
+  const named=text.match(namedDate);
   if(calendar){[year,month,day]=calendar.slice(1).map(Number);}
   else if(named){
     month=months.indexOf(named[1].slice(0,3).toLowerCase())+1;day=Number(named[2]);year=Number(named[3]??year);
@@ -75,7 +76,18 @@ export function parseResetTime(expression,publishedAt) {
     const nextDay=/\btomorrow\b|내일/i.test(text)?1:0;
     const d=new Date(Date.UTC(sourceDay.year,sourceDay.month-1,sourceDay.day+nextDay));
     year=d.getUTCFullYear();month=d.getUTCMonth()+1;day=d.getUTCDate();
-  }else return null;
+  }else{
+    // 모델이 기한만 발췌한 경우 같은 글의 명시된 오늘 날짜와 게시지 현지 날짜가 일치해야 한다.
+    if(!/^(by|before)\s+/i.test(text)||!sourceText.includes(text)||!/\btoday\b/i.test(sourceText)||
+      /\b(?:tomorrow|yesterday|next|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|\d{4}-\d\d-\d\d/i.test(sourceText))return null;
+    const dates=[...sourceText.matchAll(new RegExp(namedDate,'ig'))];
+    if(dates.length!==1)return null;
+    const [,name,date,explicitYear]=dates[0];
+    if(months.indexOf(name.slice(0,3).toLowerCase())+1!==sourceDay.month||Number(date)!==sourceDay.day||
+      (explicitYear&&Number(explicitYear)!==sourceDay.year))return null;
+    const deadline=localToUtc(year,sourceDay.month,sourceDay.day,hour,minute,zone);
+    return deadline!==null&&deadline>publishedAt?{timestamp:deadline,relation:'deadline',basis:'원문의 당일 날짜와 기한'}:null;
+  }
   const timestamp=localToUtc(year,month,day,hour,minute,zone);
   return timestamp===null?null:{timestamp,basis:'원문 날짜·시각·시간대'};
 }

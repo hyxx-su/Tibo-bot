@@ -184,7 +184,7 @@ Return only the schema fields. validation_feedback is an internal error code: co
   // 시각은 AI가 만든 날짜가 아니라, 원문에 실제 존재하는 시간 표현에서만 계산한다.
   const expression=result.status==='scheduled'?result.time_expression.trim():'';
   const timeSource=expression?sources.find(source=>source.text.includes(expression)):null;
-  const time=timeSource&&typeof timeSource.date==='string'?parseResetTime(expression,publishedTimestamp(timeSource)):null;
+  const time=timeSource&&typeof timeSource.date==='string'?parseResetTime(expression,publishedTimestamp(timeSource),timeSource.text):null;
   if(time&&/\b(by|before)\b|까지/i.test(expression))time.relation='deadline';
   return {...result,model,title_ko:result.title_ko?.trim().slice(0,60)??'',reset_type:resetType,type_evidence:resetType==='unknown'?'':typeEvidence,time_expression:timeSource?expression:'',summary_ko:result.summary_ko.slice(0,600),time,previousExpectedAt:Number.isFinite(post.previousExpectedAt)?post.previousExpectedAt:null,usage:data.usageMetadata??null};
 }
