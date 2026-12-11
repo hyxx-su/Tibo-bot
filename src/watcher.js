@@ -2,6 +2,7 @@ export {sendNotification} from './notifications.js';
 import {seedLegacyGuild,pendingSetupJobs} from './guild-settings.js';
 import {queueDeliveries,queuePostNotification,pendingDeliveries,processDeliveryJob} from './deliveries.js';
 import {collectTimelinePage,compareTiboHead} from './collector.js';
+import {tiboFeedIds,verifiedTiboPost} from './tibo-feed.js';
 import {analyzeReset,literalReplyAnalysis,resetNotification,postNotification} from './reset-analysis.js';
 import {acquirePoll,recordPage,pendingJobs,claimPost,advancePost,retryPost,analysisRetryPolicy,reserveAnalysis,deferAnalysis,resolveQuoteContext} from './watch-store.js';
 
@@ -14,11 +15,39 @@ async function dispatchPending(env) {
   if(jobs.length)await env.PROBE_JOBS.sendBatch(jobs);
 }
 
+async function checkTiboFeed(env,now) {
+  const state=await env.DB.prepare('SELECT baseline_id FROM watch_state WHERE id=1').first();
+  if(!state?.baseline_id)return;
+  const ids=(await tiboFeedIds(now)).filter(id=>BigInt(id)>BigInt(state.baseline_id));
+  if(!ids.length)return;
+  const {results}=await env.DB.prepare('SELECT id FROM watched_posts WHERE id IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify(ids)).all();
+  const missing=ids.filter(id=>!results.some(row=>row.id===id));
+  // 삭제되거나 확인할 수 없는 글이 뒤의 후보를 영구히 막지 않게 한다.
+  const offset=missing.length>4?Math.floor(now/300000)*4%missing.length:0;
+  const signal=AbortSignal.timeout(12000);
+  const posts=[];
+  for(const id of missing.slice(offset).concat(missing.slice(0,offset)).slice(0,4)){
+    if(signal.aborted)break;
+    try{
+      const post=await verifiedTiboPost(id,signal);
+      if(post)posts.push(post);
+    }catch{continue;}
+  }
+  // 일부 글만 담긴 피드이므로 기본 목록의 기준점, 복구 커서, 성공 시각은 건드리지 않는다.
+  const added=posts.length?(await recordPage(env.DB,posts,now,false)).added:0;
+  log({event:'watch-feed-check',candidates:missing.length,verified:posts.length,added});
+}
+
 async function poll(env,job) {
   const token=crypto.randomUUID();
   if(!await acquirePoll(env.DB,Date.now(),token))return;
   try{
     await seedLegacyGuild(env);
+    if(env.SITE_RESETS_ENABLED==='true'&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
+      try{await checkTiboFeed(env,Date.now());}
+      catch{log({event:'watch-feed-check-failed'});}
+    }
     await dispatchPending(env);
     const setupJobs=await pendingSetupJobs(env.DB,Date.now());
     if(setupJobs.length)await env.PROBE_JOBS.sendBatch(setupJobs);
