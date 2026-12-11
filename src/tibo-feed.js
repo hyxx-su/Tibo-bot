@@ -16,7 +16,7 @@ async function json(url,signal){
 }
 
 // 피드는 누락 후보 ID를 찾는 데만 쓴다. 외부 분류와 본문은 알림 근거로 전달하지 않는다.
-export async function tiboFeedIds(now){
+async function radarIds(now){
   const feed=await json('https://codex-reset.com/api/feed',AbortSignal.timeout(4000));
   const fetched=Date.parse(feed?.fetched_at);
   if(feed?.version!==1||feed.profile?.handle!==account||feed.stale!==false||!Number.isFinite(fetched)||
@@ -30,6 +30,26 @@ export async function tiboFeedIds(now){
     ids.add(item.id);
   }
   return [...ids].sort((a,b)=>postTime(b)-postTime(a)).slice(0,40);
+}
+
+async function resetIds(now){
+  const status=await json('https://codex-resets.com/api/v1/status',AbortSignal.timeout(4000));
+  const generated=Date.parse(status?.meta?.generated_at);
+  if(status?.meta?.api_version!=='v1'||!Number.isFinite(generated)||Math.abs(now-generated)>15*60000||!status.data)
+    throw new Error('Invalid reset status');
+  return [status.data.scheduled_reset,status.data.latest_reset].filter(row=>{
+    if(!validId(row?.id)||row.source?.type!=='x_post'||row.source.author!==account||row.source.url!==original(row.id))return false;
+    const at=postTime(row.id);
+    return at<=now&&now-at<=48*3600000&&Math.abs(at-Date.parse(row.announced_at))<1000;
+  }).map(row=>row.id);
+}
+
+export async function tiboFeedIds(now){
+  // 두 목록의 상태 판정은 사용하지 않는다. 예정과 완료는 실제 원문 분석을 거쳐 구분한다.
+  const radar=await radarIds(now).catch(()=>null);
+  const resets=await resetIds(now).catch(()=>null);
+  if(!radar&&!resets)throw new Error('No valid Tibo snapshot');
+  return [...new Set([...(resets??[]),...(radar??[])])];
 }
 
 function source(tweet,author,id){
@@ -56,11 +76,11 @@ export async function verifiedTiboPost(id,signal){
   const {tweet}=await json('https://api.fxtwitter.com/'+account+'/status/'+id,signal);
   const post=source(tweet,account,id);
   if(!post||!visible||/^RT @/i.test(post.text))return null;
-  // X의 긴 글 미리보기는 첫 부분만 제공한다. 실제로 생략된 긴 글에만 접두 일치를 허용한다.
   const parent=tweet.replying_to?.toLowerCase(),parentId=tweet.replying_to_status;
   const reply=/^[a-z0-9_]{1,15}$/.test(parent??'')&&validId(parentId)&&BigInt(parentId)<BigInt(id);
   // X 기본 미리보기는 답글 앞의 수신자 핸들을 숨긴다. 실제 답글일 때만 비교에서 제외한다.
   const full=plain(reply&&!visible.startsWith('@')?post.text.replace(/^(?:@[a-z0-9_]{1,15}\s+)+/i,''):post.text);
+  // 긴 글은 X 미리보기가 명시적으로 생략된 경우에만 접두 일치를 허용한다.
   if(visible!==full&&!(tweet.is_note_tweet===true&&visible.length>=180&&visible.endsWith('…')&&full.startsWith(visible.slice(0,-1))))return null;
   const context=[];
   if(reply){
