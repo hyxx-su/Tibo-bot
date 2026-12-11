@@ -74,7 +74,7 @@ export async function parseTimeline(response) {
 }
 
 const independentTimeline='https://teapawt.org';
-const timelineSources=['https://nitter.mie.foundation','https://nitter.tiekoetter.is',independentTimeline];
+const timelineSources=['https://nitter.mie.foundation',independentTimeline];
 
 async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ignoreIncompleteBefore}={}) {
   const url=new URL(`/${author}/with_replies`,baseUrl);
@@ -83,7 +83,11 @@ async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ig
     redirect:'manual',headers:{'User-Agent':'TiboBot/0.1 (+https://github.com/hyxx-su/Tibo-bot)'},
     signal:AbortSignal.timeout(9000),
   });
-  if(!response.ok){await response.body?.cancel();throw new Error('Post source unavailable: '+response.status);}
+  if(!response.ok){
+    const error=new Error('Post source unavailable: '+response.status);
+    if(response.status===429)error.rateLimit=response.headers.get('Retry-After')??'';
+    await response.body?.cancel();throw error;
+  }
   const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)),author);
   const posts=[];
   for(const post of page.posts){
@@ -103,14 +107,20 @@ async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ig
 export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo,options={}) {
   if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
   // 구 배포 설정으로 실행 중인 작업도 동일한 신규 경로를 사용한다.
-  const preferred=baseUrl==='https://x.noodl3.net'?timelineSources[0]:baseUrl.replace(/\/$/,'');
+  const configured=baseUrl.replace(/\/$/,'');
+  const preferred=['https://x.noodl3.net','https://nitter.tiekoetter.is'].includes(configured)?timelineSources[0]:configured;
   if(!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
   const sources=[preferred,...timelineSources.filter(source=>source!==preferred)];
+  const limits=[];
   for(const [index,source] of sources.entries()){
     try{return await readTimelineSource(source,cursor,author,options);}
     catch(error){
       const fallback=sources[index+1];
-      if(!fallback)throw error;
+      if(error.rateLimit!==undefined)limits.push(error.rateLimit);
+      if(!fallback){
+        if(limits.length)error.sourceLimits=limits;
+        throw error;
+      }
       console.warn(JSON.stringify({event:'timeline-source-fallback',from:source,to:fallback}));
     }
   }

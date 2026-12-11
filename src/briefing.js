@@ -1,7 +1,7 @@
 import {collectTimelinePage} from './collector.js';
 import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
-import {geminiRetryAfter} from './gemini-retry.js';
+import {geminiRetryAfter,parseRetryAfter} from './gemini-retry.js';
 import {webhookDelivery} from './news-webhook.js';
 
 const originalDefaults='poteto,elonmusk,theo,bcherny,officiallogank';
@@ -388,12 +388,17 @@ export async function processBriefJob(message,env) {
   }catch(error){
     const mirrorStatus=/^Post source unavailable: (\d{3})$/.exec(error.message);
     const validation=error.code==='model_validation';
+    const limited=error.sourceLimits?.length>0;
     const reason=validation?error.reason:(mirrorStatus?'source_http':error.code==='model_http'?'model_http':'external_or_storage');
     let delaySeconds=Math.max(60,secondsUntil(accountLeaseUntil),error.retryAfter??0);
-    if(kind==='brief-account'&&(validation||(error.code==='model_http'&&(error.status===429||error.status===503)))){
+    if(kind==='brief-account'&&(limited||validation||(error.code==='model_http'&&(error.status===429||error.status===503)))){
       // 같은 응답이 재생성될 때 매분 할당량을 소비하지 않도록 검증 실패에도 대기 시간을 둔다.
       const fallback=validation?1800:error.status===429?900:300;
-      const retryAt=Math.max(accountLeaseUntil,Date.now()+(error.retryAfter||fallback)*1000);
+      // 수집 경로가 모두 실패했을 때만 적용한다. 한 회차의 여러 계정이 동시에 재시도하지 않게 분산한다.
+      const now=Date.now();
+      const wait=limited?Math.max(300,...error.sourceLimits.map(value=>parseRetryAfter(value,now,maxBriefRetrySeconds)))
+        +Math.floor(Math.random()*60):error.retryAfter||fallback;
+      const retryAt=Math.max(accountLeaseUntil,now+wait*1000);
       // 큐와 Cron은 같은 임대를 확인한다. 늦게 돌아온 응답이 새 소유자의 만료 시각을 변경하지 않도록 한다.
       const saved=await env.DB.prepare('UPDATE news_source_leases SET lease_until=? WHERE day=? AND author=? AND lease_until=?')
         .bind(retryAt,day,author,accountLeaseUntil).run();
