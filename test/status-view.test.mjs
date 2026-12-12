@@ -42,3 +42,17 @@ for(const channelId of [undefined,'not-a-channel'])test(`알림 채널 미설정
 test('실제 전송 실패가 있으면 건수를 노출하지 않고 권한 확인을 안내한다',()=>{
   const data=statusMessage({...base,hasFailures:true});assert.match(data.embeds[0].title,/🔴 일부 알림/);assert.match(data.embeds[0].description,/권한/);assert.doesNotMatch(JSON.stringify(data),/2건|전송 실패/);
 });
+
+test('브리핑이 늦으면 현재 단계만 보여주고 Tibo 수집 장애가 있을 때는 함께 표시한다',()=>{
+  for(const [remaining,expected] of [[2,/수집·분석 대기/],[0,/Discord 전송 확인/]]){
+    const briefing={remaining,end:now-900000};
+    const response=statusMessage({...base,briefing});
+    assert.equal(response.flags,64);
+    assert.match(response.embeds[0].title,/Daily News.*지연/);
+    assert.match(field(response,'Daily News'),expected);
+    const failure=statusMessage({...base,briefing,state:{...base.state,last_error:'poll_failed'}});
+    assert.match(failure.embeds[0].title,/새 글/);
+    assert.match(field(failure,'Daily News'),expected);
+  }
+  assert.match(statusMessage({...base,briefing:{unavailable:true}}).embeds[0].title,/확인하지 못했어요/);
+});

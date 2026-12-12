@@ -910,3 +910,22 @@ test('브리핑 전송이 제한된 회차는 중복 큐와 Cron 모두 대기�
   assert.equal(messages.length,1);
   assert.equal(state.posts,2);
 });
+
+test('지연 조회는 요청한 서버에서 1분 이상 늦은 미완료 회차에 한해 남은 분석을 계산한다',async t=>{
+  const {briefingDelay}=await import('../src/briefing.js');
+  const {DB}=await staging(t);
+  await DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author,other',0,'1',1),('4','5','other',0,'2',0)").run();
+  await DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  await DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'author','null').run();
+  assert.equal(await briefingDelay(DB,'2',end+59000),null);
+  assert.equal(await briefingDelay(DB,'4',end+61000),null);
+  assert.equal(await briefingDelay(DB,'8',end+61000),null);
+  assert.deepEqual(await briefingDelay(DB,'2',end+61000),{end,remaining:1});
+  await DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'other','null').run();
+  assert.deepEqual(await briefingDelay(DB,'2',end+61000),{end,remaining:0});
+  await DB.prepare("INSERT INTO news_receipts VALUES('3',?,'1',0,'8')").bind('brief:'+edition).run();
+  assert.equal(await briefingDelay(DB,'2',end+61000),null);
+  await DB.prepare("DELETE FROM news_receipts").run();
+  await DB.prepare("INSERT INTO briefing_delivery_state VALUES(?,'3','',1,0)").bind(edition).run();
+  assert.equal(await briefingDelay(DB,'2',end+61000),null);
+});
