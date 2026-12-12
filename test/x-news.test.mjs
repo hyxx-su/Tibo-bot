@@ -982,17 +982,28 @@ test('모델 버전이 명확한 글과 짧은 반응에 인용문 주장을 섞
   assert.equal(model.mock.callCount(),1);
 });
 
-test('두 대상의 배수 비교를 기간 내 증가율로 바꾸면 선택된 기사의 표현만 교정한다',async t=>{
-  const text='Teams will consume 20X more tokens than individuals within two years.';
-  const requests=[];
-  t.mock.method(globalThis,'fetch',async(url,init)=>{
-    const items=JSON.parse(JSON.parse(init.body).contents[0].parts[0].text);
-    requests.push(items);
-    const title=requests.length===1?'팀 토큰 사용량 20배 증가 전망':'팀 토큰 사용량, 개인의 20배 전망';
-    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({id:'1',title,summary:'팀이 개인보다 20배 더 많은 토큰을 쓸 것으로 예상해요.',evidence:text})}]}}]});
+for(const firstTitle of ['팀 토큰 사용량 20배 증가 전망','팀 토큰 사용량 개인 대비 20배 증가 전망']){
+  test('실제 배수 비교를 증가율로 바꾼 제목만 교정한다 · '+firstTitle,async t=>{
+    const text='Teams will consume 20X more tokens than individuals within two years.';
+    const requests=[];
+    t.mock.method(globalThis,'fetch',async(url,init)=>{
+      const items=JSON.parse(JSON.parse(init.body).contents[0].parts[0].text);
+      requests.push(items);
+      const title=requests.length===1?firstTitle:'팀 토큰 사용량, 개인의 20배 전망';
+      return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({id:'1',title,summary:'팀이 개인보다 20배 더 많은 토큰을 쓸 것으로 예상해요.',evidence:text})}]}}]});
+    });
+    const item=await selectBrief({GEMINI_API_KEY:'fixture'},'author',[{...source,text}]);
+    assert.equal(item.title,'팀 토큰 사용량, 개인의 20배 전망');
+    assert.equal(requests.length,2);
+    for(const [row] of requests)assert.match(row.scope,/비교 대상/);
   });
+}
+
+test('원문이 명시한 전년 대비 사용량 증가는 교정하지 않는다',async t=>{
+  const text='We used 20X more tokens than last year.';
+  const result={id:'1',title:'토큰 사용량, 전년 대비 20배 증가',summary:'작년보다 20배 많은 토큰을 사용했어요.',evidence:text};
+  const model=t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]}));
   const item=await selectBrief({GEMINI_API_KEY:'fixture'},'author',[{...source,text}]);
-  assert.equal(item.title,'팀 토큰 사용량, 개인의 20배 전망');
-  assert.equal(requests.length,2);
-  for(const [row] of requests)assert.match(row.scope,/비교 대상/);
+  assert.equal(item.title,result.title);
+  assert.equal(model.mock.callCount(),1);
 });
