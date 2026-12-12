@@ -792,3 +792,48 @@ test('목록 수집 제한은 가장 긴 대기 시간을 지키며 재시도 �
   assert.equal(calls,2);
   assert.equal(await env.DB.prepare('SELECT 1 FROM news_editions').first(),null);
 });
+
+test('브리핑은 과거 목록을 한 번 재확인하고 인사·단순 인용 뒤의 기사를 한 번 분석해 정각에 복구한다',async t=>{
+  const env=await staging(t),queued=[];
+  const close=Date.UTC(2026,11,10,11,30),day=new Date(close).toISOString(),start=close-3600000;
+  let now=start,reads=0,analyses=0;
+  t.mock.method(Date,'now',()=>now);
+  env.NITTER_BASE_URL='https://api.fxtwitter.com';
+  env.GEMINI_API_KEY='fixture';
+  env.PROBE_JOBS={async sendBatch(jobs){queued.push(...jobs);}};
+  await env.DB.prepare('INSERT INTO briefing_clock VALUES(1,?)').bind(close-12*3600000).run();
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','desk',0,'1',1)").run();
+  const item=(time,text)=>{
+    const id=String(BigInt(time-1288834974657)<<22n);
+    return {id,text,type:'status',url:'https://x.com/desk/status/'+id,created_timestamp:time/1000,author:{screen_name:'desk'}};
+  };
+  const target=item(start-300000,'Launch of a new tool');
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(new URL(url).hostname==='api.fxtwitter.com'){
+      const old=item(start-13*3600000,'Older news');
+      const greetings=Array.from({length:12},(_,i)=>item(start-i*1000,'Thanks!'));
+      return Response.json({code:200,results:++reads===1?[old]:[...greetings,item(start-20000,'Concerned https://example.org/'),target,old]});
+    }
+    assert.equal(new URL(url).hostname,'generativelanguage.googleapis.com');
+    const data=JSON.parse(JSON.parse(options.body).contents[0].parts[0].text);
+    assert.deepEqual(data.map(s=>s.text),[target.text]);
+    analyses++;
+    const result={id:'1',title:'새 도구 출시',summary:'새 도구를 출시했어요.',evidence:target.text};
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(result)}]}}]});
+  });
+  for(let i=0;i<=12;i++){
+    now=start+i*300000;
+    await scheduleBriefings(env,now);
+    if(i===0||i===10){
+      const job=queued.pop();
+      assert.equal(job.body.kind,'brief-account');
+      assert.equal(job.delaySeconds,5);
+      await processBriefJob({...job,ack(){},retry(){assert.fail('retry');}},env);
+    }
+    if(i<10)assert.equal(queued.length,0);
+    else assert.equal(queued.length,i<12?1:2);
+  }
+  assert.equal(reads,2);assert.equal(analyses,1);
+  assert.deepEqual(queued.map(job=>[job.body.kind,job.body.day,job.delaySeconds]),[['brief-send',day,600],['brief-send',day,0]]);
+  assert.equal(JSON.parse((await env.DB.prepare('SELECT result FROM news_editions').first()).result).id,target.id);
+});
