@@ -224,6 +224,21 @@ export function briefingStatus(row){
   return row?.channel_id?'켜짐 · <#'+row.channel_id+'>':'켜짐 · Tibo 게시글 채널 설정 대기';
 }
 
+// 상태 명령에서 요청한 서버만 조회한다. 발송 직후 정리 전인 회차와 다른 서버의 지연은 제외한다.
+export async function briefingDelay(db,guild,now=Date.now()) {
+  const row=await db.prepare(`SELECT b.day,s.accounts FROM briefing_backlog b
+    JOIN (${briefingRoutes}) s ON s.guild_id=?2 AND s.enabled=1 AND s.channel_id IS NOT NULL
+    WHERE b.day<=?3 AND s.configured_at<=unixepoch(b.day)*1000
+    AND NOT EXISTS(SELECT 1 FROM briefing_delivery_state d WHERE d.day=b.day AND d.channel_id=s.channel_id AND d.complete=1)
+    AND NOT EXISTS(SELECT 1 FROM news_receipts r WHERE r.channel_id=s.channel_id AND r.delivery_key='brief:'||b.day AND r.message_id IS NOT NULL)
+    ORDER BY b.day LIMIT 1`).bind(defaultAccountsAt(now),guild,new Date(now-60000).toISOString()).first();
+  if(!row)return null;
+  const accounts=row.accounts.split(',');
+  const {ready}=await db.prepare('SELECT COUNT(*) AS ready FROM news_editions WHERE day=? AND author IN (SELECT value FROM json_each(?))')
+    .bind(row.day,JSON.stringify(accounts)).first();
+  return {end:Date.parse(row.day),remaining:accounts.length-ready};
+}
+
 async function pendingEditionRoutes(env,day,author=null) {
   const end=Date.parse(day);
   const {results:routes}=await env.DB.prepare(`SELECT s.guild_id,s.accounts,s.channel_id,d.lease_until FROM (${briefingRoutes}) s
@@ -441,7 +456,9 @@ export async function processBriefJob(message,env) {
     const mirrorStatus=/^Post source unavailable: (\d{3})$/.exec(error.message);
     const validation=error.code==='model_validation';
     const limited=error.sourceLimits?.length>0;
-    const reason=validation?error.reason:(mirrorStatus?'source_http':error.code==='model_http'?'model_http':'external_or_storage');
+    const reason=validation?error.reason:mirrorStatus?'source_http':error.code==='model_http'?'model_http':
+      error.name==='TimeoutError'?'timeout':error.code==='webhook_history_unconfirmed'?'history':
+      kind==='brief-send'&&error.status?'discord_http':'external_or_storage';
     let delaySeconds=Math.max(60,secondsUntil(accountLeaseUntil),error.retryAfter??0);
     if(kind==='brief-account'&&(limited||validation||(error.code==='model_http'&&(error.status===429||error.status===503)))){
       // 같은 응답이 재생성될 때 매분 할당량을 소비하지 않도록 검증 실패에도 대기 시간을 둔다.
@@ -458,7 +475,8 @@ export async function processBriefJob(message,env) {
       if(!saved.meta.changes){message.ack();return true;}
       delaySeconds=secondsUntil(retryAt);
     }
-    console.log(JSON.stringify({event:'briefing-retry',kind,reason,status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null),delaySeconds}));
+    console.log(JSON.stringify({event:'briefing-retry',kind,reason,day:new Date(end).toISOString(),
+      ...(kind==='brief-account'&&/^[a-z0-9_]{1,15}$/.test(author??'')?{author}:{}),status:error.status??(mirrorStatus?Number(mirrorStatus[1]):null),delaySeconds}));
     // 긴 대기나 큐 재시도 소진 후에도 Cron이 미완료 계정을 다시 맡는다.
     if(message.attempts<3&&delaySeconds<=maxQueueDelaySeconds)message.retry({delaySeconds});else message.ack();
   }

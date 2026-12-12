@@ -2,7 +2,7 @@ import {formatKoreanTime} from './reset-time.js';
 
 const colors={healthy:0x57F287,warning:0xFEE75C,error:0xED4245};
 
-export function statusMessage({state,hasFailures,gateway,channelId,resetChannelId,setupComplete=false,now=Date.now()}) {
+export function statusMessage({state,hasFailures,gateway,briefing,channelId,resetChannelId,setupComplete=false,now=Date.now()}) {
   const hasSuccess=Number.isFinite(state?.last_success)&&state.last_success>0;
   // 내부 처리 정보는 숨겨도 지연·실패를 정상 상태로 안내하지 않도록 판정에 사용한다.
   const stale=hasSuccess&&(now-state.last_success>180000||state.last_success>now+60000);
@@ -23,13 +23,17 @@ export function statusMessage({state,hasFailures,gateway,channelId,resetChannelI
     severity='warning';title='🟡 첫 확인을 기다리고 있어요';description='잠시 후 다시 확인해 주세요.';
   }else if(stale){
     severity='warning';title='🟡 새 글 확인이 지연되고 있어요';description='잠시 후 다시 확인해 주세요.';
+  }else if(briefing){
+    severity='warning';title=briefing.unavailable?'🟡 브리핑 상태를 확인하지 못했어요':'🟡 Daily News 발송이 지연되고 있어요';
   }
+  const progress=briefing&&!briefing.unavailable?(briefing.remaining?'수집·분석 대기 중':'Discord 전송 확인 중'):null;
   return {
     embeds:[{
       title,color:colors[severity],...(description?{description}:{}),
       fields:[
         {name:'Tibo 게시글',value:valid(channelId)?`<#${channelId}>`:'꺼짐',inline:true},
         {name:'리셋 확인',value:valid(resetChannelId)?`<#${resetChannelId}>`:'꺼짐',inline:true},
+        ...(progress?[{name:'Daily News',value:formatKoreanTime(briefing.end)+' 회차 · '+progress,inline:false}]:[]),
         {name:'최근 확인',value:hasSuccess?`${formatKoreanTime(state.last_success)}\n<t:${Math.floor(state.last_success/1000)}:R>`:'아직 확인 전',inline:false},
       ],
       footer:{text:'새 게시글을 1분마다 확인해요.'},

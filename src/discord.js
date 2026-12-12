@@ -1,6 +1,6 @@
 import {validId,canManage,channelMenu,channelSettingsContent,notificationTypes,configureGuild,seedLegacyGuild} from './guild-settings.js';
 import {readLimitedText,discordPlainText} from './input.js';
-import {briefingRoute,briefingStatus,briefingAccounts} from './briefing.js';
+import {briefingRoute,briefingStatus,briefingAccounts,briefingDelay} from './briefing.js';
 import {gatewayStatus} from './gateway.js';
 import {collectLatestPost} from './collector.js';
 import {analyzePost} from './gemini.js';
@@ -90,9 +90,11 @@ export async function handleDiscord(request, env) {
     try{
       await seedLegacyGuild(env);
       const settings=await env.DB.prepare('SELECT channel_id,reset_channel_id,setup_complete FROM guild_settings WHERE guild_id=? AND active=1').bind(interaction.guild_id).first();
-      const {state,hasFailures}=await readWatchStatus(env.DB,interaction.guild_id);
-      const gateway=await gatewayStatus(env);
-      return Response.json({type:4,data:statusMessage({state,hasFailures,gateway,channelId:settings?.channel_id,resetChannelId:settings?.reset_channel_id,setupComplete:settings?.setup_complete===1})});
+      const [{state,hasFailures},gateway,briefing]=await Promise.all([
+        readWatchStatus(env.DB,interaction.guild_id),gatewayStatus(env),
+        env.X_NEWS_ENABLED==='true'?briefingDelay(env.DB,interaction.guild_id).catch(()=>({unavailable:true})):null,
+      ]);
+      return Response.json({type:4,data:statusMessage({state,hasFailures,gateway,briefing,channelId:settings?.channel_id,resetChannelId:settings?.reset_channel_id,setupComplete:settings?.setup_complete===1})});
     }catch{return privateReply('자동 알림 상태를 읽지 못했습니다. 배포 설정을 확인해 주세요.');}
   }
 
