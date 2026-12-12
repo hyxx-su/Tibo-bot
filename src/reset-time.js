@@ -46,17 +46,19 @@ export function parseResetTime(expression,publishedAt,sourceText='') {
     // within은 정확한 실행 시각이 아니라 게시 시각부터 계산한 상한이다.
     return amount>0&&amount*unit<=7*86400000?{timestamp:publishedAt+amount*unit,basis:'게시 시각 기준 상대시간',...(within?{relation:'deadline'}:{})}:null;
   }
-  const iso=text.match(/\b(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::\d{2})?(Z|[+-]\d{2}:\d{2})\b/i);
+  const iso=text.match(/\b(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?(Z|[+-]\d{2}:\d{2})\b/i);
   if(iso){
     const [year,month,day]=iso[1].split('-').map(Number);const [hour,minute]=iso[2].split(':').map(Number);
-    const suffix=iso[3].toUpperCase();let offset=0;
+    const second=Number(iso[3]??0);
+    if(second>59)return null;
+    const suffix=iso[4].toUpperCase();let offset=0;
     if(suffix!=='Z'){
       const [h,m]=suffix.slice(1).split(':').map(Number);
       if(h>14||m>59||(h===14&&m!==0))return null;
       offset=(h*60+m)*(suffix[0]==='-'?-1:1);
     }
     const timestamp=localToUtc(year,month,day,hour,minute,offset);
-    return timestamp===null?null:{timestamp,basis:'원문 날짜·시각·시간대'};
+    return timestamp===null?null:{timestamp:timestamp+second*1000,basis:'원문 날짜·시각·시간대'};
   }
   const clock=text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(UTC|GMT|KST|PST|PDT|PT|EST|EDT|ET)\b/i);
   if(!clock||(!clock[2]&&!clock[3]))return null;
