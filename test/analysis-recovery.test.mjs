@@ -118,3 +118,10 @@ try{
     await assert.rejects(analyzeReset({GEMINI_API_KEY:'fixture'},post),e=>e.code==='analysis_summary_evidence');
   });
 }finally{globalThis.fetch=original;}
+
+test('완료 일부만 인용한 생성 응답은 부정·조건·미래 문장 전체와 대조한다',async t=>{
+  const draft={status:'completed',reset_type:'regular',type_evidence:'global reset',evidence:'complete',summary_ko:'모든 계정에 적용됐습니다.',time_expression:''};
+  t.mock.method(globalThis,'fetch',async()=>Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify(draft)}]}}]}));
+  for(const text of ['The global reset is not complete.','Is the global reset complete?','If the global reset is complete, retry.','The global reset will be complete tonight.'])
+    await assert.rejects(analyzeReset({GEMINI_API_KEY:'fixture'},{...post,text}),{code:'analysis_contradiction'});
+});

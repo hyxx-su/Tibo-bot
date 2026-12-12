@@ -131,3 +131,10 @@ test('같은 글에서 현지 날짜와 오늘이 명시된 경우에만 날짜 
   }
   assert.equal(parseResetTime(expr,Date.parse('2026-12-12T05:00:00Z'),body),null);
 });
+
+test('초 단위 ISO 기한은 시간대 변환 후에도 유지하고 잘못된 초는 거부한다',()=>{
+  const now=Date.UTC(2026,11,12);
+  assert.equal(parseResetTime('by 2026-12-12T22:30:30Z',now).timestamp,Date.UTC(2026,11,12,22,30,30));
+  assert.equal(parseResetTime('2026-12-12T22:30:59+09:00',now).timestamp,Date.UTC(2026,11,12,13,30,59));
+  for(const seconds of ['60','99'])assert.equal(parseResetTime('2026-12-12T22:30:'+seconds+'Z',now),null);
+});

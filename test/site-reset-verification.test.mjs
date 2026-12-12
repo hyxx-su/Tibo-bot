@@ -84,3 +84,15 @@ try{
     await assert.rejects(sendNotification(env,'site:regular:201','text','site-correction',null,'30'),/existing message/);
   });
 }finally{globalThis.fetch=original;await mf.dispose();}
+
+test('정상 출처라도 근거를 부분 발췌한 부정·질문·미래·조건·과거·일부 계정은 보류한다',()=>{
+  for(const text of ['The reset is not complete.', 'Is the reset complete?', 'The reset will be complete in 30 minutes.',
+    'If the reset is complete, retry.', 'Last month the reset was complete.', 'The reset is complete for some accounts only.',
+    'The reset is complete. Still propagating.', 'The reset is complete for Pro only.']){
+    const result=verifySiteReset(event,{...post,text},{...completed,evidence:'complete'});
+    assert.equal(result.verification,'pending',text);
+  }
+  for(const [text,evidence] of [['The global reset is complete.','complete'],['Is the reset complete? Yes, it is.','Yes, it is.']]){
+    assert.equal(verifySiteReset(event,{...post,text},{...completed,evidence}).verification,'verified');
+  }
+});
