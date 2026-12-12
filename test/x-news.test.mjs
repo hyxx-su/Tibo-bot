@@ -29,9 +29,9 @@ function discordFixture(t){
     const path=new URL(url).pathname.replace('/api/v10','');
     const method=init.method??'GET';
     if(path==='/guilds/2')return Response.json({id:'2',owner_id:state.owner});
-    if(path==='/guilds/2/roles')return Response.json([{id:'2',permissions:'19456'}]);
+    if(path==='/guilds/2/roles')return Response.json([{id:'2',permissions:'84992'}]);
     if(path==='/guilds/2/members/9'||path==='/guilds/2/members/1')return Response.json({user:{id:path.split('/').at(-1)},roles:[]});
-    if(path==='/channels/3')return Response.json({id:'3',guild_id:'2',type:0});
+    if(path==='/channels/3')return Response.json({id:'3',guild_id:'2',type:0,permission_overwrites:state.noHistory?[{id:'1',type:1,deny:'65536',allow:'0'}]:[]});
     if(path==='/channels/3/webhooks'){
       if(state.deny)return Response.json({}, {status:403});
       if(method==='POST'){
@@ -42,7 +42,7 @@ function discordFixture(t){
       return Response.json(hooks);
     }
     if(path==='/channels/3/messages'){
-      if(method==='GET')return Response.json(messages);
+      if(method==='GET')return Response.json(state.noHistory?[]:messages);
       const body=JSON.parse(init.body);
       if(state.noticeStatus)return Response.json({}, {status:state.noticeStatus});
       const prior=body.enforce_nonce&&messages.find(m=>m.nonce===body.nonce);
@@ -860,4 +860,20 @@ test('미발표·기존 지원·조건·수치를 바꾼 브리핑은 선택한 
   const text='Nova 2.1 is available with a 2x speedup.';
   draft={id:'1',title:'Nova 2.1 공개',summary:'Nova 2.1의 속도가 2배로 빨라졌어요.',evidence:text};
   assert.equal((await selectBrief(env,'author',[{...source,text}])).summary,draft.summary);
+});
+
+test('응답 유실 뒤 채널에서 이력 읽기가 거부되면 예약을 유지하고 권한 복구 후 원본을 회수한다',async t=>{
+  const env=await staging(t),{state,messages}=discordFixture(t);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  state.fail='lost';
+  await assert.rejects(webhookDelivery(env,delivery),/Lost response/);
+  now+=180000;
+  state.noHistory=true;
+  await assert.rejects(webhookDelivery(env,delivery),e=>e.code==='webhook_history_unconfirmed');
+  assert.equal(state.posts,1);
+  assert.equal((await env.DB.prepare('SELECT message_id FROM news_receipts').first()).message_id,null);
+  state.noHistory=false;
+  assert.equal(await webhookDelivery(env,delivery),messages[0].id);
+  assert.equal(state.posts,1);
 });
