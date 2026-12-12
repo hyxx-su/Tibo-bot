@@ -50,16 +50,18 @@ async function reconcileSiteResets(env,current,now,token,results,health) {
       const mirrorSwitch=event&&event.sourceType!==row.source_type&&row.source_type!=='observed'&&
         event.sourceType!=='observed'&&Math.abs(Date.parse(event.announcedAt)-Date.parse(row.announced_at))<1000;
       const otherProvider=event&&((event.sourceType==='timeline_x')!==(owner==='timeline'));
-      const conflictingMirror=otherProvider&&verification==='verified'&&(!mirrorSwitch||checked.verification!=='verified');
-      if(conflictingMirror){
-        if(!health[owner])continue;
+      // 관측 후보로 격하된 한 번의 응답으로 이전 완료 알림을 정정하지 않는다.
+      const observationOnly=verification==='verified'&&event?.observationPostIds&&checked.reason==='observation_unconfirmed';
+      const awaitingConfirmation=observationOnly||(otherProvider&&verification==='verified'&&(!mirrorSwitch||checked.verification!=='verified'));
+      if(awaitingConfirmation){
+        if(!health[owner]||(observationOnly&&!health.primary))continue;
         event=null;missing=Math.min(row.missing_count+1,3);
       }
       const changed=event&&row.verification==='verified'&&!mirrorSwitch&&(event.announcedAt!==row.announced_at||event.sourceType!==row.source_type);
       if(missing>=3||changed){verification='retracted';reason=changed?'source_changed':'source_removed';}
-      else if(!conflictingMirror&&row.verification==='verified'&&checked.verification!=='verified'){
+      else if(!awaitingConfirmation&&row.verification==='verified'&&checked.verification!=='verified'){
         verification='retracted';reason=checked.reason;
-      }else if(!conflictingMirror){verification=checked.verification;reason=checked.reason;}
+      }else if(!awaitingConfirmation){verification=checked.verification;reason=checked.reason;}
     }
     const sourceType=event?.sourceType??row.source_type;
     const announcedAt=verification==='retracted'?row.announced_at:event?.announcedAt??row.announced_at;
@@ -129,9 +131,11 @@ export async function pollSiteResets(env,now=Date.now()) {
     for(const row of snapshot){
       if(row.source_type!=='timeline_x')continue;
       const own=timeline.get(row.event_key),other=events.get(row.event_key);
-      if(own)events.set(row.event_key,own);
-      else if(other&&(other.sourceType!=='x_post'||Math.abs(Date.parse(other.announcedAt)-Date.parse(row.announced_at))>=1000))
-        events.delete(row.event_key);
+      // 같은 글과 유형의 직접 기록이 있으면 예고 글에 연결된 관측 후보가 이를 덮지 않게 한다.
+      const matchingPost=other?.sourceType==='x_post'&&Math.abs(Date.parse(other.announcedAt)-Date.parse(row.announced_at))<1000;
+      const preferDirect=matchingPost&&own?.observationPostIds&&!['rejected','retracted'].includes(row.verification);
+      if(own&&!preferDirect)events.set(row.event_key,own);
+      else if(other&&!matchingPost)events.delete(row.event_key);
     }
     const known=new Set(snapshot.map(row=>row.event_key));
     const statements=[...events.values()].filter(event=>!known.has(event.key)).map(event=>env.DB.prepare(`INSERT OR IGNORE INTO site_reset_events
