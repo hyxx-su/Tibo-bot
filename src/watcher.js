@@ -53,7 +53,7 @@ async function poll(env,job) {
     // 기준점은 마지막 페이지까지 저장한 뒤 이동한다. 중간에 중단되면 동일 페이지를 다시 읽어도 글 ID로 중복 제거된다.
     for(let step=0;step<2;step++){
       let page;
-      try{page=await collectTimelinePage(env.NITTER_BASE_URL,pending?.cursor,undefined,{db:env.DB,highWater:state.high_water_id});}
+      try{page=await collectTimelinePage(env.NITTER_BASE_URL,pending?.cursor,undefined,{profileId:env.X_PROFILE_IDS?.thsottiaux,db:env.DB,highWater:state.high_water_id});}
       catch(error){
         if(pending && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message)){
           await env.DB.prepare('DELETE FROM tibo_page_recovery WHERE cursor=? AND EXISTS(SELECT 1 FROM watch_state WHERE id=1 AND poll_token=?)').bind(pending.cursor,token).run();
@@ -182,7 +182,7 @@ async function processPost(env,job) {
 
 async function replayPost(env,postId) {
   if(!/^\d{1,20}$/.test(postId??''))throw new Error('Invalid replay post');
-  const page=await collectTimelinePage(env.NITTER_BASE_URL,null,undefined,{db:env.DB});
+  const page=await collectTimelinePage(env.NITTER_BASE_URL,null,undefined,{profileId:env.X_PROFILE_IDS?.thsottiaux,db:env.DB});
   const post=page.posts.find(post=>post.id===postId);
   if(!post)throw new Error('Replay post not on current timeline');
   // 계정 관리 권한이 필요한 Queue에서 지정한 실제 글만 재수집한다. 완료 이력은 덮어쓰지 않는다.
@@ -214,7 +214,7 @@ async function reviewBankedPost(env,postId) {
 
 async function reanalyzePost(env,postId) {
   if(!/^\d{1,20}$/.test(postId??''))throw new Error('Invalid reanalysis post');
-  const page=await collectTimelinePage(env.NITTER_BASE_URL,null,undefined,{db:env.DB}).catch(()=>null);
+  const page=await collectTimelinePage(env.NITTER_BASE_URL,null,undefined,{profileId:env.X_PROFILE_IDS?.thsottiaux,db:env.DB}).catch(()=>null);
   const post=page?.posts.find(source=>source.id===postId)??await verifiedTiboPost(postId,AbortSignal.timeout(12000));
   if(!post)throw new Error('Reanalysis post not verified');
   // 관리자 Queue의 지정 글 한 건만 재분석한다. 기존 링크 메시지를 수정하므로 중복 발송하지 않는다.

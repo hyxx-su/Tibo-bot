@@ -117,13 +117,16 @@ function feedPage(body,author) {
   return {posts:[...posts.values()].sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1),nextCursor:null};
 }
 
-function profilePage(payload,author) {
+function profilePage(payload,author,profileId) {
   if(payload?.code!==200||!Array.isArray(payload.results)||payload.results.length>200)throw new Error('Invalid profile timeline');
   const byId=new Map();
   const threads=new Set();
   for(const tweet of payload.results){
     if(tweet?.type!=='status'||tweet.reposted_by)continue;
     const handle=tweet.author?.screen_name?.toLowerCase();
+    // 핸들이 변경되거나 다른 계정이 재사용한 경우 검증할 수 없는 다른 형식으로 우회하지 않는다.
+    if(profileId&&(handle===author)!==(tweet.author?.id===profileId))
+      throw Object.assign(new Error('Profile account mismatch'),{code:'profile_mismatch'});
     const post=profilePost(tweet,handle,tweet.id);
     if(!post){
       if(handle===author)throw new Error('Post source returned no complete post');
@@ -161,9 +164,10 @@ function profilePage(payload,author) {
   return {posts,nextCursor:cursor?cursorPrefix+cursor:null};
 }
 
-async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ignoreIncompleteBefore}={}) {
+async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ignoreIncompleteBefore,profileId}={}) {
   const profile=baseUrl===profileTimeline,feed=baseUrl===profileFeed;
-  const url=new URL(feed?'/'+author+'/feed.xml':profile?'/2/profile/'+author+'/statuses':'/'+author+'/with_replies',baseUrl);
+  const lookup=profileId?'id:'+profileId:author;
+  const url=new URL(feed?'/'+author+'/feed.xml':profile?'/2/profile/'+lookup+'/statuses':'/'+author+'/with_replies',baseUrl);
   if(profile){
     url.searchParams.set('count','20');
     url.searchParams.set('with_replies','true');
@@ -180,7 +184,7 @@ async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ig
     await response.body?.cancel();throw error;
   }
   const body=await readLimitedText(response,2*1024*1024);
-  const page=feed?feedPage(body,author):profile?profilePage(JSON.parse(body),author):await parseTimelinePage(new Response(body),author);
+  const page=feed?feedPage(body,author):profile?profilePage(JSON.parse(body),author,profileId):await parseTimelinePage(new Response(body),author);
   const posts=[];
   for(const post of page.posts){
     const directQuote=(allowQuoteOnly||profile||feed)&&post.context?.some(source=>source.relation==='quote'&&source.via===post.id&&source.text.trim());
@@ -214,6 +218,7 @@ async function readSources(sources,cursor,author,options) {
       if(failure||limits.length)console.warn(JSON.stringify({event:'timeline-source-fallback',to:source}));
       return page;
     }catch(error){
+      if(error.code==='profile_mismatch')throw error;
       failure=error;
       if(error.rateLimit===undefined)continue;
       const delay=parseRetryAfter(error.rateLimit,Date.now(),7*86400)||(source===profileTimeline?5:300);
@@ -230,6 +235,7 @@ async function readSources(sources,cursor,author,options) {
 
 export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo,options={}) {
   if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
+  if(options.profileId!==undefined&&(typeof options.profileId!=='string'||!/^[1-9]\d{0,19}$/.test(options.profileId)))throw new Error('Invalid X profile ID');
   const configured=baseUrl.replace(/\/$/,'');
   const preferred=['https://x.noodl3.net','https://nitter.tiekoetter.is'].includes(configured)?timelineSources[0]:configured;
   if(preferred!==profileTimeline&&!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
@@ -249,7 +255,7 @@ export async function compareTiboHead(page,db) {
   return alternative.posts.filter(post=>!post.pinned&&BigInt(post.id)>=(oldest??0n)&&!ids.has(post.id));
 }
 
-export async function collectLatestPost(baseUrl,db) {
-  const {posts:[post]}=await collectTimelinePage(baseUrl,null,tibo,{db});
+export async function collectLatestPost(baseUrl,db,profileId) {
+  const {posts:[post]}=await collectTimelinePage(baseUrl,null,tibo,{db,profileId});
   return post;
 }

@@ -120,7 +120,7 @@ export async function processDiscordJob(message, env) {
       try{content=await configureGuild(env,job);}catch(error){if(![403,404].includes(error.status))throw error;content='서버 또는 채널에 접근할 수 없습니다. 봇 권한과 서버 관리 권한을 확인해 주세요. 기존 설정은 유지됩니다.';}
       await updateOriginal(env,job,content);
     }else if(job.kind==='discord-collect'){
-      const post=await collectLatestPost(env.NITTER_BASE_URL,env.DB);
+      const post=await collectLatestPost(env.NITTER_BASE_URL,env.DB,env.X_PROFILE_IDS?.thsottiaux);
       await env.PROBE_JOBS.send({...job,kind:'discord-analyze',post});
     }else if(job.kind==='discord-analyze'){
       const analysis=await analyzePost(env,job.post);

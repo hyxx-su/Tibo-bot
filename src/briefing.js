@@ -302,7 +302,7 @@ async function collectEdition(env,day,author,end,lease) {
     for(let i=0;i<4&&(i===0||Date.now()+60000<lease);i++){
       let page;
       try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author,{
-        db:env.DB,allowQuoteOnly:true,ignoreIncompleteBefore:collectionCutoff(end-editionIntervalMs),
+        db:env.DB,profileId:env.X_PROFILE_IDS?.[author],allowQuoteOnly:true,ignoreIncompleteBefore:collectionCutoff(end-editionIntervalMs),
       });}
       catch(error){
         if(cursor && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message))
