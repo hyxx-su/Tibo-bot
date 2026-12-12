@@ -107,3 +107,56 @@ test('단수형 기록은 그 제공자의 정상 목록에서 세 번 연속 �
   await tick();assert.equal((await record(row)).verification,'retracted');
   await tick();assert.deepEqual(sent.map(m=>m.method),['POST','PATCH']);assert.match(sent[1].path,/\/messages\/301$/);
 });
+
+async function observationAfterConfirmation(t){
+  const f=await fixture(t);
+  const plan=timeline(start-8*3600000),current=timeline(start-60000);
+  await f.save(current,'Happy Nova day. Reset landed.',
+    {status:'completed',reset_type:'regular',evidence:'Reset landed.',type_evidence:'Reset landed.'},
+    [{id:plan.id,author:'thsottiaux',relation:'quote',via:current.id,text:'Reset lands by 8pm PST.'}]);
+  f.feeds.timeline.push(current);
+  await f.tick();
+  assert.equal((await f.record(current)).verification,'verified');
+  const observedAt=iso(start-10*60000);
+  f.feeds.timeline=[old,{...current,confirmed:false,announcement_state:'none'},
+    {...plan,source:'operator-observed',observation_result:'reset_observed',observed_at:observedAt,announced_at:observedAt}];
+  return {...f,current};
+}
+
+test('완료 글이 관측 후보로 바뀌어도 같은 글의 직접 기록이 있으면 정정하거나 중복 발송하지 않는다',async t=>{
+  const {feeds,sent,tick,record,current,db}=await observationAfterConfirmation(t);
+  feeds.primary.push(primary(current));
+  for(let i=0;i<5;i++)await tick();
+  assert.equal((await record(current)).verification,'verified');
+  assert.equal((await record(current)).missing_count,0);
+  assert.equal((await db.prepare('SELECT source_type FROM site_reset_events WHERE source_id=?').bind(current.id).first()).source_type,'x_post');
+  assert.deepEqual(sent.map(m=>m.method),['POST']);
+  assert.equal(sent[0].body.embeds[0].color,0x57F287);
+});
+
+test('직접 기록이 늦게 나타나도 일시적인 관측 전환이나 출처 장애로 완료 알림을 취소하지 않는다',async t=>{
+  const {feeds,sent,tick,record,current}=await observationAfterConfirmation(t);
+  feeds.primaryStatus=503;
+  for(let i=0;i<4;i++)await tick();
+  assert.equal((await record(current)).missing_count,0);
+  feeds.primaryStatus=200;
+  await tick();assert.equal((await record(current)).missing_count,1);
+  await tick();assert.equal((await record(current)).missing_count,2);
+  feeds.primary.push(primary(current));
+  await tick();
+  assert.equal((await record(current)).missing_count,0);
+  assert.equal((await record(current)).verification,'verified');
+  assert.equal(sent.length,1);
+});
+
+test('발표 시각이 다른 직접 기록과 관측만 남으면 세 번 확인 후 정정하고 자동 재승인하지 않는다',async t=>{
+  const {feeds,sent,tick,record,current}=await observationAfterConfirmation(t);
+  feeds.primary.push({...primary(current),announced_at:iso(start-300000)});
+  await tick();await tick();assert.equal(sent.length,1);
+  await tick();assert.equal((await record(current)).verification,'retracted');
+  feeds.primary=[primary(old),primary(current)];
+  await tick();
+  assert.equal((await record(current)).verification,'retracted');
+  assert.deepEqual(sent.map(m=>m.method),['POST','PATCH']);
+  assert.match(sent[1].path,/\/messages\/301$/);
+});
