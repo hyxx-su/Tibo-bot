@@ -253,3 +253,16 @@ test('답글 대상과 일치하는 핸들만 수신자로 분리하고 짧은 �
   assert.equal(summaryReviewTargets(reply('Red, green, blue. Pick three.'),{title_ko:'세 가지 중 세 가지 선택'})[0].codes[0],'literal_choice');
   assert.equal(summaryReviewTargets(reply('Not the entry we expected, but the entry we deserved.'),{bullets:['예상하지 못한 내용이에요.']})[0].codes[0],'missing_contrast');
 });
+
+test('공식 가입 링크만 안내한 답글은 상위 게시글의 혜택을 공지하지 않는다',async()=>{
+  const {literalReplyAnalysis,postNotification}=await import('../src/reset-analysis.js');
+  const reply={...post,text:'Sign up for ChatGPT Business: https://chatgpt.com/pricing/?type=team',
+    context:[{id:'1',author:'thsottiaux',relation:'thread',text:'A banked reset is now available.'}]};
+  const result=literalReplyAnalysis(reply);
+  assert.equal(result.status,'unrelated');
+  assert.equal(result.metrics.calls,0);
+  assert.match(postNotification(reply,result),/ChatGPT Business 가입 안내/);
+  assert.doesNotMatch(postNotification(reply,result),/초기화|저장형/);
+  assert.equal(literalReplyAnalysis({...reply,text:reply.text+' Usage reset is done.'}),null);
+  assert.equal(literalReplyAnalysis({...reply,text:reply.text.replace('chatgpt.com','chatgpt.com.example.org')}),null);
+});
