@@ -87,3 +87,17 @@ test('수집 경로마다 Retry-After를 공유하고 대기가 끝난 경로만
   assert.equal((await read(null,{db})).posts[0].id,tweet(1).id);
   assert.equal(calls.length,4);
 });
+
+test('검증된 고유 ID로 조회하고 핸들 변경·재사용은 다른 경로로 발송하지 않는다',async t=>{
+  const calls=[];
+  const row=tweet(2);
+  row.author.id='1234';
+  t.mock.method(globalThis,'fetch',async url=>{calls.push(url.pathname);return json([row]);});
+  await read(null,{profileId:'1234'});
+  assert.equal(calls[0],'/2/profile/id:1234/statuses');
+  await assert.rejects(read(null,{profileId:'9999'}),{code:'profile_mismatch'});
+  row.author.screen_name='other';
+  await assert.rejects(read(null,{profileId:'1234'}),{code:'profile_mismatch'});
+  await assert.rejects(read(null,{profileId:'1234?x'}),/Invalid X profile ID/);
+  assert.equal(calls.length,3);
+});
