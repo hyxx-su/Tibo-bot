@@ -266,3 +266,18 @@ test('공식 가입 링크만 안내한 답글은 상위 게시글의 혜택을 
   assert.equal(literalReplyAnalysis({...reply,text:reply.text+' Usage reset is done.'}),null);
   assert.equal(literalReplyAnalysis({...reply,text:reply.text.replace('chatgpt.com','chatgpt.com.example.org')}),null);
 });
+
+test('기호만 쓴 답글은 상대와 원래 기호를 그대로 전달하고 감정을 추정하지 않는다',async()=>{
+  const {literalReplyAnalysis}=await import('../src/reset-analysis.js');
+  for(const marks of ['!!','!?','？','！']){
+    const entry={...post,text:'@reader '+marks};
+    const result=literalReplyAnalysis(entry);
+    assert.equal(result.metrics.calls,0);
+    assert.equal(result.bullets.length,1);
+    assert.ok(result.bullets[0].includes('“'+marks+'”'));
+    assert.match(result.bullets[0],/@reader/);
+    assert.doesNotMatch(result.bullets[0],/열광|출시|비판|환영/);
+    assert.equal(literalReplyAnalysis({...entry,text:'@other '+marks}),null);
+    assert.equal(literalReplyAnalysis({...entry,context:[{...entry.context[0],text:'Reset today?'}]}),null);
+  }
+});
