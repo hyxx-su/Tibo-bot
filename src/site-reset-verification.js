@@ -1,3 +1,4 @@
+import {supportsCompletion} from './reset-evidence.js';
 import {publishedTimestamp} from './reset-time.js';
 
 const resetPlan={
@@ -53,6 +54,7 @@ export function verifySiteReset(event,post,analysis) {
   if(analysis.status!=='completed'&&!mixed)return result('pending','completion_unconfirmed');
   if(analysis.reset_type!==event.type)return result('pending','type_mismatch');
   if(typeof analysis.evidence!=='string'||!analysis.evidence.trim()||!post.text.includes(analysis.evidence))return result('pending','completion_evidence_missing');
+  if(!mixed&&!supportsCompletion(post.text,analysis.evidence))return result('pending','completion_evidence_missing');
   if(observed&&!mixed){
     const statement=post.text.trim().split(/[.!?\n]/,1)[0].trim();
     if(qualified.test(post.text)||!confirmsPriorReset(event.type,statement))return result('pending','completion_evidence_missing');

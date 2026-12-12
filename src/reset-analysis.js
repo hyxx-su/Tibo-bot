@@ -1,3 +1,4 @@
+import {supportsCompletion} from './reset-evidence.js';
 import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp,parseResetTime,formatKoreanTime} from './reset-time.js';
 import {geminiRetryAfter} from './gemini-retry.js';
@@ -195,11 +196,17 @@ Return only the schema fields. validation_feedback is an internal error code: co
   if(result.status==='mentioned'&&!result.evidence.trim()&&/\busage(?: limits?| allowances?)? reset\b/i.test(post.text))result.evidence=post.text;
   if(result.status!=='unrelated'&&(!result.evidence.trim()||!sources.some(source=>source.text.includes(result.evidence))||!result.summary_ko.trim()))throw analysisError('analysis_evidence','Reset evidence missing',{usage:data.usageMetadata});
   if(['completed','in_progress'].includes(result.status)&&!post.text.includes(result.evidence))throw analysisError('analysis_current_evidence','Current post evidence missing',{usage:data.usageMetadata});
-  if(result.status==='completed'&&/\b(?:not (?:yet )?(?:done|finished|completed?|applied|banked)|still (?:propagating|rolling out|being applied)|will (?:reset|bank|credit)|hasn't (?:finished|completed)|cancelled|canceled)\b/i.test(result.evidence))throw analysisError('analysis_contradiction','Completion evidence contradicts status');
   // 완료 근거 일부만 발췌해도 같은 글의 나머지 대상 미확인을 지울 수 없다.
   if(result.status==='completed'&&/\bno (?:update|confirmation) (?:yet )?(?:for|on|about) (?:the )?(?:other|remaining) (?:plans|accounts|users)\b/i.test(post.text)){
     result.status='mentioned';result.evidence=post.text;result.status_correction='unconfirmed_scope';
   }
+  // 감사 인사만 인용했으나 바로 뒤에 독립된 완료문이 있으면 실제 완료문을 근거로 보존한다.
+  if(result.status==='completed'&&/^(thanks|thank you)[!. ]*$/i.test(result.evidence.trim())&&post.text.startsWith(result.evidence)){
+    const statement=post.text.slice(result.evidence.length).trim();
+    if(resetTopic.test(statement)&&supportsCompletion(post.text,statement))result.evidence=statement;
+  }
+  if(result.status==='completed'&&!supportsCompletion(post.text,result.evidence))
+    throw analysisError('analysis_contradiction','Completion evidence contradicts status');
   // 시각은 AI가 만든 날짜가 아니라, 원문에 실제 존재하는 시간 표현에서만 계산한다.
   const expression=result.status==='scheduled'?result.time_expression.trim():'';
   const timeSource=expression?sources.find(source=>source.text.includes(expression)):null;
