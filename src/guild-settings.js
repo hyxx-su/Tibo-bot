@@ -1,7 +1,7 @@
 import {briefingAccounts,briefingRoute,briefingStatus,retainedBriefingAccountsSql} from './briefing.js';
 import {findNewsHook} from './news-webhook.js';
-import {discordApi,validId} from './discord-api.js';
-export {discordApi,validId};
+import {discordApi,validId,memberPermissions,hasChannelPermissions} from './discord-api.js';
+export {discordApi,validId,memberPermissions};
 
 
 export const canManage=permissions=>typeof permissions==='string'&&/^\d{1,30}$/.test(permissions)&&(BigInt(permissions)&40n)!==0n;
@@ -15,23 +15,8 @@ export const channelSettingsContent=row=>`알림 종류별로 채널을 선택�
 export const welcomeContent='반가워요! 저는 Tibo봇이에요.\n이제부터 이 채널에서 Tibo 게시글과 리셋 확인 알림을 보내드릴게요.\n서버 관리자는 아래 메뉴 또는 `/채널`에서 종류별로 채널을 바꾸거나 알림을 끌 수 있어요.';
 const needsSetup='(setup_complete=0 OR reselect_needed=1)';
 
-export function memberPermissions(guild,roles,member) {
-  if(guild.owner_id===member.user?.id)return 8n;
-  return roles.filter(role=>role.id===guild.id||member.roles?.includes(role.id)).reduce((bits,role)=>bits|BigInt(role.permissions),0n);
-}
-
 export function canSend(guild,roles,member,channel) {
-  let permissions=memberPermissions(guild,roles,member);
-  if(permissions&8n)return true;
-  const overwrites=channel.permission_overwrites??[];
-  const everyone=overwrites.find(o=>o.type===0&&o.id===guild.id);
-  if(everyone)permissions=(permissions&~BigInt(everyone.deny))|BigInt(everyone.allow);
-  let allow=0n,deny=0n;
-  for(const o of overwrites)if(o.type===0&&member.roles?.includes(o.id)){allow|=BigInt(o.allow);deny|=BigInt(o.deny);}
-  permissions=(permissions&~deny)|allow;
-  const own=overwrites.find(o=>o.type===1&&o.id===member.user?.id);
-  if(own)permissions=(permissions&~BigInt(own.deny))|BigInt(own.allow);
-  return (permissions&19456n)===19456n; // VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS
+  return hasChannelPermissions(guild,roles,member,channel,19456n); // VIEW_CHANNEL | SEND_MESSAGES | EMBED_LINKS
 }
 
 export async function seedLegacyGuild(env) {

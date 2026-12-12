@@ -1,4 +1,4 @@
-import {discordApi,validId} from './discord-api.js';
+import {discordApi,validId,hasChannelPermissions} from './discord-api.js';
 import {readLimitedText} from './input.js';
 
 function assertTestDestination(env,guild,channel) {
@@ -34,8 +34,24 @@ export async function findNewsHook(env,guild,channel,name) {
   return made;
 }
 
+// 읽기 권한이 없을 때도 Discord는 빈 메시지 목록을 반환한다.
+// 응답을 잃은 POST를 재시도할 때만 실제 역할과 채널별 덮어쓰기를 검증한다.
+async function confirmHistoryAccess(env,guild,channel) {
+  const app=env.DISCORD_APPLICATION_ID;
+  const [server,roles,bot,target]=await Promise.all([
+    discordApi(env,'/guilds/'+guild),discordApi(env,'/guilds/'+guild+'/roles'),
+    discordApi(env,'/guilds/'+guild+'/members/'+app),discordApi(env,'/channels/'+channel),
+  ]);
+  if(!validId(app)||server?.id!==guild||bot?.user?.id!==app||target?.id!==channel||target.guild_id!==guild||
+    ![0,5].includes(target.type)||!hasChannelPermissions(server,roles,bot,target,1024n|65536n)){
+    const error=new Error('Webhook history access unconfirmed');
+    error.code='webhook_history_unconfirmed';
+    throw error;
+  }
+}
+
 // Discord는 웹후크 POST에 nonce를 보장하지 않는다. 전송 예약 시각부터 이력을 확인한 뒤에만 재전송한다.
-async function reconcileReceipt(env,channel,key,receipt,marker,editionId) {
+async function reconcileReceipt(env,guild,channel,key,receipt,marker,editionId) {
   const db=env.DB;
   const since=receipt.created_at-5000;
   const scan=await db.prepare('SELECT after_id FROM webhook_history_scan WHERE channel_id=? AND delivery_key=? AND started_at=?')
@@ -43,7 +59,13 @@ async function reconcileReceipt(env,channel,key,receipt,marker,editionId) {
   let after=scan?.after_id??(BigInt(Math.max(0,since-1420070400000))<<22n).toString();
   const clear=db.prepare('DELETE FROM webhook_history_scan WHERE channel_id=? AND delivery_key=? AND started_at=?').bind(channel,key,receipt.created_at);
   for(let page=0;page<3;page++){
-    const history=await discordApi(env,'/channels/'+channel+'/messages?limit=100&after='+after);
+    const path='/channels/'+channel+'/messages?limit=100&after='+after;
+    let history=await discordApi(env,path);
+    if(!history.length&&Date.now()-receipt.created_at>=120000){
+      await confirmHistoryAccess(env,guild,channel);
+      // 첫 조회와 권한 확인 사이 권한이 복원되었을 수도 있다.
+      history=await discordApi(env,path);
+    }
     const match=history.find(m=>m.webhook_id===receipt.hook_id && (!m.timestamp||Date.parse(m.timestamp)>=since) &&
       (m.content?.split('\n').includes(marker)||m.embeds?.some(e=>e.footer?.text===marker)||
        m.components?.some(card=>card.type===17&&card.components?.some(part=>part.type===10&&
@@ -53,6 +75,8 @@ async function reconcileReceipt(env,channel,key,receipt,marker,editionId) {
         .bind(match.id,channel,key,receipt.created_at),clear]);
       return match.id;
     }
+    if(history.some(m=>m.webhook_id===receipt.hook_id&&!m.content&&!m.embeds?.length&&!m.components?.length))
+      throw new Error('Webhook history content unavailable');
     // 요청 시간 제한보다 긴 유예를 두어 진행 중인 POST와 겹치지 않게 한다.
     if(Date.now()-receipt.created_at<120000)throw new Error('Unconfirmed webhook delivery');
     if(history.length<100||history.some(m=>Date.parse(m.timestamp)>receipt.created_at+120000)){
@@ -74,7 +98,7 @@ export async function webhookDelivery(env,{guild,channel,key,name,payload,editId
   let receipt=await read();
   if(receipt?.message_id && !editId)return receipt.message_id;
   if(receipt&&!editId){
-    const recovered=await reconcileReceipt(env,channel,key,receipt,marker,editionId);
+    const recovered=await reconcileReceipt(env,guild,channel,key,receipt,marker,editionId);
     if(recovered)return recovered;
     receipt=null;
   }
@@ -97,8 +121,9 @@ export async function webhookDelivery(env,{guild,channel,key,name,payload,editId
   if(!response.ok){
     // 4xx 는 발송이 거절된 응답이다. 응답 유실 또는 5xx 때에는 예약을 보존한다.
     if(!editId && [400,401,403,404,429].includes(response.status))
-      await db.prepare('DELETE FROM news_receipts WHERE channel_id=? AND delivery_key=? AND message_id IS NULL').bind(channel,key).run();
+      await db.prepare('DELETE FROM news_receipts WHERE channel_id=? AND delivery_key=? AND hook_id=? AND created_at=? AND message_id IS NULL').bind(channel,key,hook.id,receipt.created_at).run();
     const error=new Error('Webhook request failed');
+    error.status=response.status;
     error.code='webhook_'+response.status;
     error.retryAfter=Number(response.headers.get('Retry-After'))||undefined;
     await response.body?.cancel();
