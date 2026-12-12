@@ -49,3 +49,18 @@ test('최근이라는 단어가 있어도 미래·진행·요청을 완료 이�
   assert.deepEqual(resetQuestionIntent('오늘 최근 초기화 있니'),{intent:'status',dayOffset:0});
   assert.deepEqual(resetQuestionIntent('어제 최근 초기화 있었니'),{intent:'status',dayOffset:-1});
 });
+
+test('수집 지연 중 이력과 출처에만 마지막 확인 시각을 붙이고 실시간 완료는 단정하지 않는다',()=>{
+  const now=Date.parse('2026-10-27T00:00:00Z');
+  const input={state:{baseline_id:'1',last_success:now-600000,last_error:'poll_failed'},posts:[],siteResets:[
+    {verification:'verified',missing_count:0,reset_type:'regular',announced_at:'2026-10-26T07:00:00Z',original_url:'https://x.com/thsottiaux/status/100'}
+  ]};
+  for(const snapshot of [input,{...input,state:{baseline_id:'1',last_success:now-60000},pending:true}]){
+    const history=resetQuestionReply(snapshot,now,{intent:'history'});
+    assert.match(history,/전체 목록은 2026-10-27 08:(50|59).*확인 중.*2026-10-26 16:00/);
+    assert.doesNotMatch(history,/https?:/);
+    assert.match(resetQuestionReply(snapshot,now,{intent:'source'}),/확인 중.*출처: https:/);
+    assert.doesNotMatch(resetQuestionReply(snapshot,now,{intent:'completed',dayOffset:0}),/2026-10-26|완료/);
+  }
+  assert.doesNotMatch(resetQuestionReply({...input,state:null},now,{intent:'history'}),/2026-10-26/);
+});
