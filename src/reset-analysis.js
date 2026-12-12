@@ -58,7 +58,8 @@ export function literalReplyAnalysis(post) {
   const greeting=/^(?:hi|hello|good (?:morning|evening))[!.]{0,3}$/i.test(text);
   if(!punctuation&&!greeting)return null;
   const context=post.context??[];
-  if(punctuation&&context.some(source=>resetTopic.test(source.text??'')))return null;
+  // 상대가 인용한 제3자의 사용량 언급만으로 기호 답글을 리셋 공지로 분석하지 않는다.
+  if(punctuation&&context.some(source=>source.relation!=='thread-quote'&&resetTopic.test(source.text??'')))return null;
   const parents=context.filter(source=>source.relation==='thread');
   const author=parents.length===1&&/^[a-z0-9_]{1,15}$/i.test(parents[0].author??'')?parents[0].author:null;
   const words='“'+text+'”라고 ';
