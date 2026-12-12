@@ -73,6 +73,8 @@ export function briefingCandidates(posts,author,end) {
 
 function hasBriefingText(post) {
   const text=(post.text??'').replace(/https?:\/\/\S+|@[a-z0-9_]{1,15}\b/gi,'').trim();
+  // 한 단어 반응이나 제품명만 있는 인용은 그 자체로 보도할 사실이 없다. 띄어쓰기가 없는 중국어는 유지한다.
+  if(/^[a-z0-9_+.-]+[!?…]*$/i.test(text))return false;
   return /[\p{L}\p{N}]/u.test(text)&&!/^(?:hi|hello|thanks|thank you|huge|wow|nice|great|love it)[!.\s]*$/i.test(text);
 }
 
@@ -204,7 +206,7 @@ export function briefingStatus(row){
 
 async function pendingEditionRoutes(env,day,author=null) {
   const end=Date.parse(day);
-  const {results:routes}=await env.DB.prepare(`SELECT s.guild_id,s.accounts FROM (${briefingRoutes}) s
+  const {results:routes}=await env.DB.prepare(`SELECT s.guild_id,s.accounts,s.channel_id,d.lease_until FROM (${briefingRoutes}) s
     LEFT JOIN briefing_delivery_state d ON d.day=? AND d.channel_id=s.channel_id
     WHERE s.enabled=1 AND s.channel_id IS NOT NULL AND s.configured_at<=? AND COALESCE(d.complete,0)=0
     AND (? IS NULL OR instr(','||s.accounts||',', ','||?||',')>0)
@@ -216,6 +218,20 @@ async function pendingEditionRoutes(env,day,author=null) {
 
 async function enqueueBriefJobs(queue,jobs) {
   for(let i=0;i<jobs.length;i+=100)await queue.sendBatch(jobs.slice(i,i+100));
+}
+
+async function readyDeliveryJobs(db,day,routes,prepared) {
+  const end=Date.parse(day),delaySeconds=secondsUntil(end);
+  let ready=routes.filter(row=>row.accounts.split(',').every(author=>prepared.has(author))&&!(row.lease_until>Date.now()));
+  if(delaySeconds&&ready.length){
+    // 정각까지 채널당 하나만 예약한다. 예약 직후 큐가 유실돼도 정각 Cron은 임대가 끝난 행을 복구한다.
+    const {results}=await db.prepare(`INSERT OR IGNORE INTO briefing_delivery_state(day,channel_id,lease_until)
+      SELECT ?,value,? FROM json_each(?) RETURNING channel_id`)
+      .bind(day,end,JSON.stringify(ready.map(row=>row.channel_id))).all();
+    const claimed=new Set(results.map(row=>row.channel_id));
+    ready=ready.filter(row=>claimed.delete(row.channel_id));
+  }
+  return ready.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds}));
 }
 
 async function scheduleEdition(env,day,now) {
@@ -239,9 +255,7 @@ async function scheduleEdition(env,day,now) {
   const jobs=[...accounts].map((author,i)=>({body:{kind:'brief-account',author,day},
     ...(env.NITTER_BASE_URL===profileTimeline?{delaySeconds:5*(i+1)}:{})}));
   // 늦은 회차도 마지막 계정 완료 시 깨어나므로 미완료 구독에는 발송 작업이 필요 없다.
-  const sendRoutes=routes.filter(row=>row.accounts.split(',').every(a=>prepared.has(a)));
-  const delaySeconds=secondsUntil(end);
-  jobs.push(...sendRoutes.map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds})));
+  jobs.push(...await readyDeliveryJobs(env.DB,day,routes,prepared));
   await enqueueBriefJobs(env.PROBE_JOBS,jobs);
   const retryInterval=(now-end<recoveryMs?5:15)*60000;
   const retryAt=now<end?now-now%retryInterval+retryInterval:now+retryInterval;
@@ -296,10 +310,21 @@ async function collectEdition(env,day,author,end,lease) {
         throw error;
       }
       const merged=new Map([...posts,...page.posts].map(post=>[post.id,post]));
-      posts=briefingCandidates([...merged.values()],author,end).map(({id,author,date,text,context})=>({id,author,date,text:text.slice(0,3000),
+      posts=briefingCandidates([...merged.values()].filter(hasBriefingText),author,end).map(({id,author,date,text,context})=>({id,author,date,text:text.slice(0,3000),
         ...(context?.length?{context:context.slice(-2).map(c=>({author:c.author,relation:c.relation,text:c.text.slice(0,600)}))}:{})}));
       const tail=page.posts.filter(p=>!p.pinned&&!p.threadParent).at(-1);
       const tailTime=tail?(end>=firstPreparedEdition?postTime(tail):publishedTimestamp(tail)):null;
+      // 사전 수집 첫 장에 과거 글만 있으면 빈 결과를 확정하지 않고 발행 10분 전에 한 번 더 확인한다.
+      const recheck=end-10*60000;
+      if(!previous&&i===0&&!posts.length&&Date.now()<recheck&&page.posts.every(post=>{
+        const at=postTime(post);
+        return at!==null&&at<=collectionCutoff(end-editionIntervalMs);
+      })){
+        await env.DB.prepare('UPDATE news_source_leases SET lease_until=? WHERE day=? AND author=? AND lease_until=?')
+          .bind(recheck,...args).run();
+        console.log(JSON.stringify({event:'briefing-source-recheck',day,author,until:recheck}));
+        return;
+      }
       const covered=posts.length===12||(tailTime!==null&&tailTime<=collectionCutoff(end-editionIntervalMs));
       if(page.snapshot&&!covered)throw new Error('Briefing time range incomplete');
       const finished=!page.nextCursor||covered;
@@ -329,9 +354,7 @@ async function collectEdition(env,day,author,end,lease) {
   if(!routes.length)return;
   const {results}=await env.DB.prepare('SELECT author FROM news_editions WHERE day=?').bind(day).all();
   const ready=new Set(results.map(row=>row.author));
-  const delaySeconds=secondsUntil(end);
-  const jobs=routes.filter(row=>row.accounts.split(',').every(account=>ready.has(account)))
-    .map(row=>({body:{kind:'brief-send',guild:row.guild_id,day},delaySeconds}));
+  const jobs=await readyDeliveryJobs(env.DB,day,routes,ready);
   await enqueueBriefJobs(env.PROBE_JOBS,jobs);
 }
 
