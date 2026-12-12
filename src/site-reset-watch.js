@@ -71,10 +71,11 @@ async function reconcileSiteResets(env,current,now,token,results,health) {
     }
     if(['rejected','retracted'].includes(verification)){
       // 보낸 서버와 메시지 ID를 보존한다. 정정 실패를 신규 메시지 전송으로 대체하지 않는다.
+      // 완료 상태가 대부분이므로 정정할 게시글 ID로 먼저 좁혀 전체 발송 이력 읽기를 피한다.
       const content=siteResetCorrection({...row,verification_reason:reason});
       statements.push(env.DB.prepare(`INSERT OR IGNORE INTO post_deliveries(post_id,guild_id,kind,channel_id,content,message_id)
         SELECT post_id,guild_id,'site-correction',channel_id,?,message_id FROM post_deliveries
-        WHERE post_id=? AND kind='site-reset' AND phase='done' AND message_id IS NOT NULL AND ${guard}`).bind(content,row.event_key,token));
+        WHERE post_id=? AND kind='site-reset' AND likely(phase='done') AND message_id IS NOT NULL AND ${guard}`).bind(content,row.event_key,token));
       statements.push(env.DB.prepare(`UPDATE post_deliveries SET phase='cancelled' WHERE post_id=? AND kind='site-reset' AND phase='pending' AND ${guard}`).bind(row.event_key,token));
     }
   }
