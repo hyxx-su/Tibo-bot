@@ -75,9 +75,14 @@ async function reconcileSiteResets(env,current,now,token,results,health) {
       // 보낸 서버와 메시지 ID를 보존한다. 정정 실패를 신규 메시지 전송으로 대체하지 않는다.
       // 완료 상태가 대부분이므로 정정할 게시글 ID로 먼저 좁혀 전체 발송 이력 읽기를 피한다.
       const content=siteResetCorrection({...row,verification_reason:reason});
-      statements.push(env.DB.prepare(`INSERT OR IGNORE INTO post_deliveries(post_id,guild_id,kind,channel_id,content,message_id)
+      // 운영자가 오정정을 복구한 뒤 실제 철회가 발생하면 같은 메시지의 취소된 정정만 다시 사용한다.
+      statements.push(env.DB.prepare(`INSERT INTO post_deliveries(post_id,guild_id,kind,channel_id,content,message_id)
         SELECT post_id,guild_id,'site-correction',channel_id,?,message_id FROM post_deliveries
-        WHERE post_id=? AND kind='site-reset' AND likely(phase='done') AND message_id IS NOT NULL AND ${guard}`).bind(content,row.event_key,token));
+        WHERE post_id=? AND kind='site-reset' AND likely(phase='done') AND message_id IS NOT NULL AND ${guard}
+        ON CONFLICT(post_id,guild_id,kind) DO UPDATE SET phase='pending',content=excluded.content,attempts=0,next_attempt=0,last_error=NULL
+        WHERE post_deliveries.phase='cancelled' AND post_deliveries.last_error='correction_reversed'
+          AND post_deliveries.channel_id=excluded.channel_id AND post_deliveries.message_id=excluded.message_id
+          AND post_deliveries.lease_until=0 AND post_deliveries.claim_token IS NULL`).bind(content,row.event_key,token));
       statements.push(env.DB.prepare(`UPDATE post_deliveries SET phase='cancelled' WHERE post_id=? AND kind='site-reset' AND phase='pending' AND ${guard}`).bind(row.event_key,token));
     }
   }
