@@ -227,6 +227,13 @@ Return only the schema fields. validation_feedback is an internal error code: co
 // 명시적 축하 대상은 소유격 제목으로 바꾸지 않는다. 문맥의 행동 주체는 이 규칙으로 추측하지 않는다.
 function constrainShortReply(post,result) {
   const text=replyText(post);
+  // 축하 인사에 등장한 모델명을 사용량 초기화의 적용 대상으로 단정하지 않는다.
+  const greeting=text.match(/^(Happy [\p{L}\p{N}][\p{L}\p{N}. -]{0,39} day)[.!]+\s+(Reset (?:has )?(?:just )?landed[.!]*)$/iu);
+  if(greeting&&result.status==='completed'&&result.reset_type==='regular'){
+    result.title_ko='사용량 초기화 완료';result.title_evidence=[greeting[2]];
+    result.bullets=['Tibo가 “'+greeting[1]+'”라고 인사하며 사용량 초기화가 끝났다고 알렸어요.'];
+    result.bullet_evidence=[text];
+  }
   const bankedFraction=text.match(/^banked\s+([1-9]\d*\s*\/\s*[1-9]\d*)[.!]?$/i);
   if(bankedFraction&&result.reset_type==='banked'&&result.status==='completed'){
     // 분수 표기에 없는 총 지급 수량·단계·계정 비율을 생성하지 않는다.
