@@ -61,7 +61,7 @@ function discordFixture(t){
       Object.assign(previous,body);return Response.json(previous);
     }
     state.posts++;
-    if(state.fail===429){state.fail=null;return Response.json({retry_after:2},{status:429,headers:{'Retry-After':'2'}});}
+    if(state.fail===429){state.fail=null;return Response.json({retry_after:state.retryBody??2},{status:429,headers:state.retryHeaders??{'Retry-After':'2'}});}
     const sent={id:String(next++),channel_id:'3',webhook_id:id,...body};messages.push(sent);
     if(state.fail==='lost'){state.fail=null;throw new Error('Lost response');}
     return Response.json(sent);
@@ -876,4 +876,37 @@ test('응답 유실 뒤 채널에서 이력 읽기가 거부되면 예약을 유
   state.noHistory=false;
   assert.equal(await webhookDelivery(env,delivery),messages[0].id);
   assert.equal(state.posts,1);
+});
+
+test('웹후크 429 본문만 있는 경우와 더 긴 헤더가 있는 경우 모두 긴 값만큼 대기한다',async t=>{
+  const env=await staging(t),{state}=discordFixture(t);
+  for(const [body,headers,delay] of [[299.4,{},300],[5,{'Retry-After':'360'},360],[600,{'Retry-After':'60'},600]]){
+    Object.assign(state,{fail:429,retryBody:body,retryHeaders:headers});
+    await assert.rejects(webhookDelivery(env,delivery),e=>e.status===429&&e.retryAfter===delay);
+    assert.equal(await env.DB.prepare('SELECT * FROM news_receipts').first(),null);
+  }
+});
+
+test('브리핑 전송이 제한된 회차는 중복 큐와 Cron 모두 대기하고 해제 후 한 번만 전송한다',async t=>{
+  const env=await staging(t),{state,messages}=discordFixture(t),jobs=[];
+  env.PROBE_JOBS={async sendBatch(batch){jobs.push(...batch);}};
+  let now=end;
+  t.mock.method(Date,'now',()=>now);
+  await env.DB.prepare("INSERT INTO news_subscriptions VALUES('2','3','author',0,'1',1)").run();
+  await env.DB.prepare('INSERT INTO briefing_backlog(day) VALUES(?)').bind(edition).run();
+  await env.DB.prepare('INSERT INTO news_editions VALUES(?,?,?)').bind(edition,'author',JSON.stringify(article)).run();
+  const job={body:{kind:'brief-send',guild:'2',day:edition},attempts:1,ack(){},retry(o){this.delay=o.delaySeconds;}};
+  Object.assign(state,{fail:429,retryBody:640,retryHeaders:{}});
+  await processBriefJob(job,env);
+  assert.equal(job.delay,640);
+  now+=600000;
+  await scheduleBriefings(env,now);
+  assert.equal(jobs.length,0);
+  await processBriefJob(job,env);
+  assert.equal(messages.length,0);
+  assert.equal(state.posts,1);
+  now+=40000;
+  await processBriefJob(job,env);await processBriefJob(job,env);
+  assert.equal(messages.length,1);
+  assert.equal(state.posts,2);
 });
