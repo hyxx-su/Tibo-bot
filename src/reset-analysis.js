@@ -47,6 +47,13 @@ function replyText(post) {
 export function literalReplyAnalysis(post) {
   if(typeof post.text!=='string')return null;
   const text=replyText(post);
+  // 상위 글의 혜택을 가입 링크 자체가 새로 발표한 것으로 오인하지 않는다.
+  const signup=/^sign up for (ChatGPT(?: (?:Business|Plus|Pro|Enterprise|Edu|Team))?|Codex)\s*:\s*https:\/\/(?:chatgpt\.com|openai\.com)\/[^\s]+$/i.exec(text);
+  if(signup){
+    const summary=signup[1]+'에 가입할 수 있는 페이지를 공유했어요.';
+    return {status:'unrelated',reset_type:'unknown',title_ko:signup[1]+' 가입 안내',title_evidence:[text],summary_ko:summary,
+      bullets:[summary],bullet_evidence:[text],metrics:{analysis_ms:0,calls:0,review:false,summary_review:false}};
+  }
   const punctuation=/^[?？]{1,8}$/.test(text);
   const greeting=/^(?:hi|hello|good (?:morning|evening))[!.]{0,3}$/i.test(text);
   if(!punctuation&&!greeting)return null;
