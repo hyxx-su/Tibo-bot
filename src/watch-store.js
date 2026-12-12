@@ -58,7 +58,10 @@ export function analysisRetryPolicy(row,error,now=Date.now()) {
   if(limited)base=rateLimitDelays[Math.min(attempts-1,rateLimitDelays.length-1)];
   const delaySeconds=Math.ceil(Math.max(error.retryAfter??0,base));
   const expires=Number.isFinite(row.discovered_at)?row.discovered_at+7*86400000:Infinity;
-  const terminal=error.permanent===true||attempts>=(recoverable?10:shortLimit)||((limited||recovery)&&now+delaySeconds*1000>expires);
+  // 503 등 일시 장애가 며칠 지속돼도 링크 메시지는 7일 내 같은 ID로 보완한다.
+  // 발견 시각이 없는 옛 데이터와 오류가 반복되는 분석 결과에는 횟수 상한도 유지한다.
+  const maxAttempts=transient&&Number.isFinite(expires)?14:recoverable?10:shortLimit;
+  const terminal=error.permanent===true||attempts>=maxAttempts||((limited||recovery)&&now+delaySeconds*1000>expires);
   return {attempts,terminal,delaySeconds,recovery:recovery&&!terminal};
 }
 export async function retryPost(db,row,token,now,error) {
