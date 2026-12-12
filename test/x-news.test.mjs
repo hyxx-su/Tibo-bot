@@ -837,3 +837,27 @@ test('브리핑은 과거 목록을 한 번 재확인하고 인사·단순 인�
   assert.deepEqual(queued.map(job=>[job.body.kind,job.body.day,job.delaySeconds]),[['brief-send',day,600],['brief-send',day,0]]);
   assert.equal(JSON.parse((await env.DB.prepare('SELECT result FROM news_editions').first()).result).id,target.id);
 });
+
+test('미발표·기존 지원·조건·수치를 바꾼 브리핑은 선택한 글만 교정한 뒤에도 틀리면 거부한다',async t=>{
+  let draft;
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async(_,options)=>{
+    calls.push(JSON.parse(JSON.parse(options.body).contents[0].parts[0].text));
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify(draft)}]}}]});
+  });
+  const env={GEMINI_API_KEY:'fixture'};
+  for(const [text,title,summary] of [
+    ['We have not announced the release date yet.','정식 출시 확정','제품을 내년 1월 1일에 출시해요.'],
+    ['We do have a writing plugin too.','글쓰기 플러그인 출시','글쓰기 플러그인이 있어요.'],
+    ['We might ship the new tool.','출시 확정','새 도구를 출시할 수 있어요.'],
+    ['The new tool is available.','도구 공개','속도가 5배 개선됐어요.'],
+  ]){
+    calls.length=0;
+    draft={id:'1',title,summary,evidence:text};
+    await assert.rejects(selectBrief(env,'author',[{...source,text},{...source,id:'124'}]),{reason:'semantics'});
+    assert.deepEqual(calls.map(group=>group.length),[2,1]);
+  }
+  const text='Nova 2.1 is available with a 2x speedup.';
+  draft={id:'1',title:'Nova 2.1 공개',summary:'Nova 2.1의 속도가 2배로 빨라졌어요.',evidence:text};
+  assert.equal((await selectBrief(env,'author',[{...source,text}])).summary,draft.summary);
+});

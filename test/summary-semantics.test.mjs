@@ -235,3 +235,21 @@ try{
     assert.ok(!prompts[0].includes('문맥 해석 예시'));assert.ok(prompts[1].includes('문맥 해석 예시'));assert.ok(prompts[2].includes('문맥 해석 예시'));
   });
 }finally{globalThis.fetch=original;}
+
+test('답글 대상과 일치하는 핸들만 수신자로 분리하고 짧은 답의 뜻을 유지한다',async()=>{
+  const reply=text=>({...post,text:'@reader '+text});
+  for(const text of ['Hi','?','Good evening!']){
+    const result=await analyzeReset({},reply(text));
+    assert.equal(result.metrics.calls,0);
+    assert.ok(result.summary_ko.includes('@reader'));
+    assert.deepEqual(result.title_evidence,[text]);
+  }
+  await assert.rejects(analyzeReset({},{...post,text:'@stranger Hi'}),{code:'analysis_configuration'});
+  for(const text of ['Might be','Nova forever']){
+    const wrong={title_ko:'모델 출시 확정',bullets:['모델을 출시한다고 밝혔습니다.']};
+    assert.deepEqual(summaryReviewTargets(reply(text),wrong),summaryReviewTargets({...post,text},wrong));
+    assert.equal(summaryReviewTargets(reply(text),wrong).length,2);
+  }
+  assert.equal(summaryReviewTargets(reply('Red, green, blue. Pick three.'),{title_ko:'세 가지 중 세 가지 선택'})[0].codes[0],'literal_choice');
+  assert.equal(summaryReviewTargets(reply('Not the entry we expected, but the entry we deserved.'),{bullets:['예상하지 못한 내용이에요.']})[0].codes[0],'missing_contrast');
+});
