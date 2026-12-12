@@ -124,6 +124,19 @@ try{
     assert.equal(policies.at(-1).terminal,true);
     assert.equal(analysisRetryPolicy({attempts:0,discovered_at:now},{...error,retryAfter:604801},now).terminal,true);
   });
+  await test('링크 발송 429 도중 분석이 끝나도 제한이 풀릴 때까지 기다렸다가 최종 요약을 한 번 보낸다',async()=>{
+    await reset();failure=503;await postJob('link');discordFailure=429;await send();
+    const blocked=await delivery();
+    assert.equal(blocked.last_error,'discord_429');
+    failure=0;discordFailure=0;
+    await db.prepare('UPDATE watched_posts SET next_attempt=0').run();await postJob('analyze');await send();
+    assert.equal((await delivery()).next_attempt,blocked.next_attempt);
+    assert.equal(calls.filter(c=>c.kind==='discord').length,1);
+    await db.prepare('UPDATE post_deliveries SET next_attempt=0').run();await send();await send();
+    assert.equal(calls.filter(c=>c.kind==='discord').length,2);
+    assert.match(calls.at(-1).content,/초기화 완료/);
+    assert.equal((await delivery()).phase,'done');
+  });
   await test('기존 메시지가 삭제되었으면 복구 PATCH를 새 POST로 바꾸지 않는다',async()=>{
     await reset();failure=503;await postJob('link');await send();failure=0;
     await db.prepare('UPDATE watched_posts SET next_attempt=0').run();await postJob('analyze');discordFailure=404;await send();
