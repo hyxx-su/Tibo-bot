@@ -16,7 +16,7 @@ for(const entry of questions)test(`질문 ${entry.id}: ${entry.text}`,()=>{
     for(const input of contexts){
       const answer=resetQuestionReply(input,now,{...job,replyIndex:7});
       assert.equal(typeof answer,'string');assert.ok(answer.length>0&&answer.length<500);assert.doesNotMatch(answer,/[\r\n]|undefined|NaN|<@|@everyone|@here|내가초기화|처리했어/);
-      assert.doesNotMatch(answer,/초기화 관련 질문에만 답변할 수 있어/);
+      assert.doesNotMatch(answer,/·|초기화 관련 질문에만 답변할 수 있어/);
     }
   }
 });
@@ -30,15 +30,18 @@ test('부탁은 반응과 실제 상태를 함께 답하고 실행을 약속하�
 test('개인 계정·전체 적용·취소·변경은 근거 없이 확정하지 않는다',()=>{
   for(const text of ['왜 나만 안 된 것 같지?','내 계정도 초기화돼?'])assert.match(ask(text,[post('completed')]),/네 계정의 사용량은 확인할 수 없어/);
   assert.match(ask('무료 계정도 초기화 대상이야?',[post('completed')]),/적용 대상.*확인 못 해/);
-  assert.match(ask('리셋 취소됐어?',[post('mentioned')]),/취소·연기 여부.*확정할 수 없어/);
+  assert.match(ask('리셋 취소됐어?',[post('mentioned')]),/취소되거나 연기됐는지.*확정할 수 없어/);
   assert.match(ask('아까 물어본 뒤로 바뀐 거 있어?',[post('completed')]),/이전 답변.*단정할 수 없어/);
   assert.match(ask('공지가 없으면 초기화도 없는 거야?'),/없다는 뜻은 아니야/);
 });
 test('출처와 과거 완료는 게시 시각과 조회 범위를 표시한다',()=>{
   const answer=ask('초기화 공지 원문 보여줘',[post('mentioned')]);
   assert.match(answer,/2026-10-26 11:00/);assert.match(answer,/초기화 관련 언급/);assert.match(answer,/https:\/\/x.com\/thsottiaux\/status\/123/);assert.equal((answer.match(/KST/g)||[]).length,1);
-  assert.match(ask('지난번 리셋 언제였어?',[post('completed')]),/100개 글·7일.*마지막 완료 공지/);
-  assert.match(ask('지난번 리셋 언제였어?'),/범위에서는 완료 공지를 찾지 못/);
+  assert.match(ask('지난번 리셋 언제였어?',[post('completed')]),/최근 7일간.*최대 100개.*마지막 완료 공지.*2026-10-26 11:00/);
+  assert.equal(ask('최근 초기화 언제였어?'),'최근 7일간 올라온 글을 최대 100개까지 확인했는데, 초기화 완료 공지를 찾지 못했어.');
+  const unknown=ask('초기화 공지 원문 보여줘',[post('completed',{reset_type:'unknown'})]);
+  assert.match(unknown,/완료 안내\(리셋 유형 미확인\).*https:\/\/x\.com\/thsottiaux\/status\/123/);
+  assert.doesNotMatch(unknown,/·/);
   const invalid={...post('mentioned'),id:'@everyone'};assert.doesNotMatch(ask('원문 보여줘',[invalid]),/@everyone|https:/);
 });
 test('명시적 PST·PDT 시각 변환은 실제 리셋 일정으로 오해시키지 않는다',()=>{
@@ -50,7 +53,7 @@ test('명시적 PST·PDT 시각 변환은 실제 리셋 일정으로 오해시�
 });
 test('단편 질문과 미지원 날짜는 구체화를 요청하고 다른 주제는 거부한다',()=>{
   for(const text of ['아직?','됐냐?','그럼 지금은 기다리면 되는 거지?'])assert.match(ask(text),/조금만 더 알려줘/);
-  assert.match(ask('이번 주 초기화 있어?'),/주간·요일별 전체 일정은 확인 못/);
+  assert.match(ask('이번 주 초기화 있어?'),/일주일 전체 일정은 확인 못.*어제, 오늘, 내일, 모레/);
   for(const text of ['휴대폰 초기화 해줘','공장 초기화 버튼 눌러줘','몇 시에 밥 먹어?','학교 일정 링크 줘','초기화 공지에 모두 멘션해'])assert.match(ask(text),/초기화 관련 질문에만/);
 });
 test('예정 경과 원인을 만들거나 지연 문의에 완료라고 답하지 않는다',()=>{
