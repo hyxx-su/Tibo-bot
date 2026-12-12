@@ -947,3 +947,37 @@ test('개별 디버깅 안내·가벼운 사용 권유는 제외하고 구체적
   assert.equal((await selectBrief(env,'author',[...posts,release])).id,release.id);
   assert.equal(model.mock.callCount(),1);
 });
+
+test('인용에서 들어온 사용량 숫자를 교정할 때 선택된 본문과 ID만 유지한다',async t=>{
+  const text='We released a new coding tool today.';
+  const context=[{author:'other',text:'We doubled usage!',relation:'quote'},{author:'third',text:'This triples usage!',relation:'thread-quote'}];
+  const requests=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    const items=JSON.parse(JSON.parse(init.body).contents[0].parts[0].text);
+    requests.push(items);
+    const summary=requests.length===1?'새 코딩 도구를 출시하고 사용량을 2배 늘렸어요.':'새 코딩 도구를 출시했어요.';
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({id:'2',title:'코딩 도구 출시',summary,evidence:text})}]}}]});
+  });
+  const story=await selectBrief({GEMINI_API_KEY:'fixture'},'author',[source,{...source,id:'124',text,context}]);
+  assert.equal(story.id,'124');
+  assert.equal(story.summary,'새 코딩 도구를 출시했어요.');
+  assert.deepEqual(requests[0][1].context,[{author:'other',relation:'quote',background:'We doubled usage!'}]);
+  assert.equal(requests[1].length,1);
+  assert.equal(requests[1][0].text,text);
+  assert.equal(requests[1][0].id,'2');
+  assert.equal(requests[1][0].context,undefined);
+});
+
+test('모델 버전이 명확한 글과 짧은 반응에 인용문 주장을 섞지 않는다',async t=>{
+  const context=[{author:'other',text:'This is a different announcement',relation:'quote'}];
+  const texts=['Version 4.2 is now available for all developers.','Look at this!'];
+  const model=t.mock.method(globalThis,'fetch',async(url,init)=>{
+    const inputs=JSON.parse(JSON.parse(init.body).contents[0].parts[0].text);
+    assert.deepEqual(inputs.map(p=>p.text),texts);
+    assert.equal(inputs.some(p=>p.context),false);
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({id:'1',title:'버전 4.2 공개',summary:'모든 개발자가 버전 4.2를 사용할 수 있어요.',evidence:texts[0]})}]}}]});
+  });
+  const story=await selectBrief({GEMINI_API_KEY:'fixture'},'author',texts.map((text,i)=>({...source,id:String(i+100),text,context})));
+  assert.equal(story.id,'100');
+  assert.equal(model.mock.callCount(),1);
+});
