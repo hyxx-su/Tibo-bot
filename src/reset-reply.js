@@ -99,8 +99,13 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
     return '원문 게시 날짜와 시간대가 필요해. PST는 UTC−8, PDT는 UTC−7이고 PT는 날짜에 따라 달라서, 원문 없이 시각을 확정하진 않을게.';
   }
   if(question.intent==='personal')return '네 계정의 사용량은 확인할 수 없어. Tibo가 올린 초기화 공지 기준으로 알려줄게.';
-  if(!state?.baseline_id||!Number.isFinite(state.last_success)||state.last_error||now-state.last_success>180000||state.last_success>now+60000)return '지금 새 공지를 확인 중이야. 조금 뒤에 다시 물어봐.';
-  if(pending)return '새 글이 들어와서 확인 중이야. 잠깐만 기다려.';
+  const hasSnapshot=state?.baseline_id&&Number.isFinite(state.last_success)&&state.last_success>0&&state.last_success<=now+60000;
+  const stale=!hasSnapshot||state.last_error||now-state.last_success>180000;
+  const archive=hasSnapshot&&['history','source'].includes(question.intent);
+  if(stale&&!archive)return '지금 새 공지를 확인 중이야. 조금 뒤에 다시 물어봐.';
+  if(pending&&!archive)return '새 글이 들어와서 확인 중이야. 잠깐만 기다려.';
+  // 보조 경로에서 이후의 글을 확보할 수 있으므로 목록 확인 시각과 글의 게시 시각을 구별한다.
+  const freshness=stale||pending?'전체 목록은 '+formatKoreanTime(state.last_success)+'에 확인했고 새 소식을 확인 중이야. ':'';
   const scope=Number.isInteger(question.dayOffset)?koreanDay(now+question.dayOffset*dayMs):null;
   const signals=[];
   for(const post of posts){
@@ -138,8 +143,8 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
   const sourceLink=signal=>signal.site||`https://x.com/thsottiaux/status/${signal.id}`;
   if(question.intent==='history'){
     const completed=signals.find(signal=>signal.analysis.status==='completed'&&!['banked','unknown'].includes(signal.analysis.reset_type));
-    if(completed?.site)return `최근 7일 범위에서 찾은 마지막 정기 리셋 실행 기록의 사이트 발표 시각은 ${formatKoreanTime(completed.at)}이야.`;
-    return completed?`최근 100개 글·7일 범위에서 찾은 마지막 완료 공지는 ${formatKoreanTime(completed.at)}에 올라왔어.`:'최근 100개 글·7일 범위에서는 완료 공지를 찾지 못했어.';
+    if(completed?.site)return freshness+`최근 7일 범위에서 찾은 마지막 정기 리셋 실행 기록의 사이트 발표 시각은 ${formatKoreanTime(completed.at)}이야.`;
+    return freshness+(completed?`최근 100개 글·7일 범위에서 찾은 마지막 완료 공지는 ${formatKoreanTime(completed.at)}에 올라왔어.`:'최근 100개 글·7일 범위에서는 완료 공지를 찾지 못했어.');
   }
   if(['source','coverage','comparison','change'].includes(question.intent)){
     const labels={scheduled:'초기화 예고',completed:'초기화 완료',in_progress:'초기화 반영 중',mentioned:'초기화 관련 언급'};
@@ -147,7 +152,7 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
     if(newest?.analysis.reset_type==='banked')Object.assign(labels,{scheduled:'저장형 리셋 지급 예정',completed:'저장형 리셋 지급 완료',in_progress:'저장형 리셋 지급 중',mentioned:'저장형 리셋 관련 언급'});
     else if(newest?.analysis.reset_type==='unknown'&&newest.analysis.status==='completed')labels.completed='완료 안내 · 리셋 유형 미확인';
     const lead=question.intent==='comparison'?'이전 답변과의 변경 여부는 단정할 수 없어. ':question.intent==='change'?'취소·연기 여부는 현재 분류만으로 확정할 수 없어. ':'';
-    return lead+(newest?`저장된 최신 ${newest.site?'사이트 실행 기록의 발표 시각은':'관련 글은'} ${formatKoreanTime(newest.at)}이야. 저장된 분류는 ‘${labels[newest.analysis.status]??'확인 불가'}’야. 출처: ${sourceLink(newest)}`:'확인할 초기화 관련 원문은 아직 못 찾았어.');
+    return freshness+lead+(newest?`저장된 최신 ${newest.site?'사이트 실행 기록의 발표 시각은':'관련 글은'} ${formatKoreanTime(newest.at)}이야. 저장된 분류는 ‘${labels[newest.analysis.status]??'확인 불가'}’야. 출처: ${sourceLink(newest)}`:'확인할 초기화 관련 원문은 아직 못 찾았어.');
   }
   // 같은 원문이 서로 다른 회차를 다룬 경우에만, 질문이 가리키는 일정으로 전환한다.
   const asksSchedule=['timing','remaining','delay','deadline'].includes(question.intent);
