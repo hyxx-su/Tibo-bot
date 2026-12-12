@@ -30,7 +30,9 @@ export async function queuePostNotification(env,post,content,kind) {
   const url=`https://x.com/thsottiaux/status/${post.id}`;
   if(content!==url)await env.DB.prepare(`UPDATE post_deliveries SET content=?,
     phase=CASE WHEN phase IN ('done','failed') THEN 'pending' ELSE phase END,
-    attempts=CASE WHEN lease_until<=? THEN 0 ELSE attempts END,next_attempt=0,last_error=NULL
+    attempts=CASE WHEN lease_until<=? THEN 0 ELSE attempts END,
+    next_attempt=CASE WHEN last_error IN ('webhook_429','discord_429') THEN next_attempt ELSE 0 END,
+    last_error=CASE WHEN last_error IN ('webhook_429','discord_429') THEN last_error END
     WHERE post_id=? AND kind='link' AND content<>? AND phase IN ('pending','done','failed')`)
     .bind(content,Date.now(),post.id,content).run();
   await queueDeliveries(env,post,content,kind);
