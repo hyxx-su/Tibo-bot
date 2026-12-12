@@ -88,4 +88,24 @@ try{
     assert.ok(jobs.some(job=>job.body.kind==='watch-post'&&job.body.postId==='200'));
     assert.ok(jobs.every(job=>!['watch-poll','site-reset-poll'].includes(job.body.kind)));
   });
+  await test('정정 재시도는 발송 이력 5만 개와 무관하게 해당 글의 완료된 메시지만 한 번 등록한다',async()=>{
+    const implementation=await readFile(new URL('../src/site-reset-watch.js',import.meta.url),'utf8');
+    const query=implementation.match(/`(INSERT OR IGNORE INTO post_deliveries\(post_id,guild_id,kind,channel_id,content,message_id\)[\s\S]*?)`/)[1]
+      .replace('$'+'{guard}',implementation.match(/const guard='(EXISTS[^']+)'/)[1]);
+    const key='site:regular:77';
+    await db.prepare("UPDATE site_reset_state SET claim_token='active' WHERE id=1").run();
+    await db.prepare(`WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<50000)
+      INSERT INTO post_deliveries(post_id,guild_id,kind,channel_id,content,message_id,phase)
+      SELECT n,'5','link','8','fixture',n,'done' FROM numbers`).run();
+    await db.batch(['done','done','done','done','pending','failed','cancelled','done'].map((phase,i)=>
+      db.prepare("INSERT INTO post_deliveries(post_id,guild_id,kind,channel_id,content,message_id,phase) VALUES(?1,?2,'site-reset',?2,'fixture',?3,?4)")
+        .bind(key,String(33+i),i===7?null:String(770+i),phase)));
+    for(const [token,expected] of [['expired',0],['active',4],['active',0]]){
+      const {meta}=await db.prepare(query).bind('corrected',key,token).run();
+      assert.equal(meta.changes,expected);
+      assert.ok(meta.rows_read<100,`정정 쿼리 읽기 ${meta.rows_read}행`);
+    }
+    const {results}=await db.prepare("SELECT message_id FROM post_deliveries WHERE kind='site-correction' AND post_id=? ORDER BY guild_id").bind(key).all();
+    assert.deepEqual(results.map(r=>r.message_id),['770','771','772','773']);
+  });
 }finally{globalThis.fetch=original;await mf.dispose();}
