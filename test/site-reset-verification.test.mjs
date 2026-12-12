@@ -96,3 +96,17 @@ test('정상 출처라도 근거를 부분 발췌한 부정·질문·미래·조
     assert.equal(verifySiteReset(event,{...post,text},{...completed,evidence}).verification,'verified');
   }
 });
+
+test('사용량 재충전 문장의 부정과 조건 및 대상 제한을 완료로 바꾸지 않는다',()=>{
+  for(const [text,expected] of [
+    ['Usage allowances were replenished for everyone.',true],
+    ['Usage allowances were not replenished.',false],
+    ['If usage allowances were replenished we would know.',false],
+    ['Usage allowances were replenished for some users.',false],
+    ['Have usage allowances been replenished?',false],
+    ['Inventory was replenished.',false],
+  ]){
+    const checked=verifySiteReset(event,{...post,text,context:[]},{...completed,evidence:'replenished',type_evidence:text});
+    assert.equal(checked.verification==='verified',expected,text);
+  }
+});
