@@ -118,6 +118,8 @@ function briefingValidationError(reason) {
   return Object.assign(new Error('Unsupported briefing summary'),{code:'model_validation',reason});
 }
 
+const comparisonRatio=/\b\d[\d,.]*\s*(?:x|times)\b[^.!?\n]{0,70}\bthan\b/i;
+
 function briefingContradiction(source,copy) {
   const text=source.replace(/https?:\/\/\S+|@[a-z0-9_]{1,15}\b/gi,'');
   const negative=/\b(?:not|never|no|hasn't|haven't|isn't|aren't|won't|didn't)\b.{0,55}\b(?:announc\w*|releas\w*|launch\w*|dates?|plans?|ship\w*)\b|(?:尚未|没有|未曾).{0,15}(?:宣布|推出|发布|上线)/i;
@@ -128,6 +130,9 @@ function briefingContradiction(source,copy) {
     !/\b(?:new|just|today|launch\w*|releas\w*|shipp\w*)\b/i.test(text)&&/(?:출시|신규|새롭게|새로 |첫 공개)/.test(copy))return true;
   if(/(?:\b(?:if|might|maybe|possibly|could|rumou?r)\b|[?？]\s*$)/i.test(text)&&
     /확정|출시 완료|도입 결정/.test(copy)&&!denied.test(copy)&&!/[?？]|가능성|조건|추측|질문/.test(copy))return true;
+  // 두 대상의 사용량 비율을 같은 대상의 과거 대비 증가율로 바꾸지 않는다.
+  if(comparisonRatio.test(text)&&/배\s*(?:더\s*)?(?:증가|늘어|성장|급증|상승)/.test(copy)&&
+    !/(?:보다|대비|비해|비교)/.test(copy))return true;
   // 링크의 상태 ID나 핸들의 숫자는 날짜·버전·배수의 근거가 될 수 없다.
   const numbers=new Set(text.replaceAll(',','').match(/\d+(?:\.\d+)*/g)??[]);
   return [...copy.replaceAll(',','').matchAll(/\d+(?:\.\d+)+|\d+(?=\s*(?:월|일|시|분|%|배|달러|시간))/g)]
@@ -159,6 +164,7 @@ export async function selectBrief(env,author,posts) {
   const sources=candidates.map(({text,context},index)=>{
     const source={id:String(index+1),author,text:text.slice(0,3000)};
     if(/everyone I know|people I know/i.test(text))source.scope='제목과 요약에서 “아는” 또는 “지인”을 써서 작성자가 직접 아는 사람으로 한정한다.';
+    if(comparisonRatio.test(text))source.scope=(source.scope??'')+' 배수는 두 대상의 비교다. 제목과 본문에 비교 대상을 명시하고 시간에 따른 증가율로 쓰지 않는다.';
     // 인용 속 다른 글은 직접 발언이 아니다. 본문과 필드명도 구분해 선택 근거로 복사되는 일을 줄인다.
     // 독립적인 장문·모델 버전 공지와 단순 한마디에는 인용 기사의 세부 주장을 싣지 않는다.
     const own=text.replace(/https?:\/\/\S+|@[a-z0-9_]{1,15}\b/gi,'').trim();
