@@ -54,7 +54,7 @@ export function literalReplyAnalysis(post) {
     return {status:'unrelated',reset_type:'unknown',title_ko:signup[1]+' 가입 안내',title_evidence:[text],summary_ko:summary,
       bullets:[summary],bullet_evidence:[text],metrics:{analysis_ms:0,calls:0,review:false,summary_review:false}};
   }
-  const punctuation=/^[?？]{1,8}$/.test(text);
+  const punctuation=/^[!?！？]{1,8}$/.test(text);
   const greeting=/^(?:hi|hello|good (?:morning|evening))[!.]{0,3}$/i.test(text);
   if(!punctuation&&!greeting)return null;
   const context=post.context??[];
@@ -69,7 +69,8 @@ export function literalReplyAnalysis(post) {
     summary=(author?'@'+author+'에게 ':'')+'“'+(when==='저녁'?'좋은 저녁이에요':'좋은 아침이에요')+'”라고 인사했어요.';
   }
   if(punctuation){
-    title=parents.length?'물음표로 답한 Tibo':'물음표를 남긴 Tibo';
+    const mark=/^[!！]+$/.test(text)?'느낌표':/^[?？]+$/.test(text)?'물음표':'문장 부호';
+    title=parents.length?mark+'로 답한 Tibo':mark+'를 남긴 Tibo';
     summary=author?'@'+author+'의 글에 '+words+'답했어요.':words+'남겼어요.';
   }
   return {status:'unrelated',reset_type:'unknown',title_ko:title,title_evidence:[text],summary_ko:summary,
