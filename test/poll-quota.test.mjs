@@ -90,8 +90,9 @@ try{
   });
   await test('정정 재시도는 발송 이력 5만 개와 무관하게 해당 글의 완료된 메시지만 한 번 등록한다',async()=>{
     const implementation=await readFile(new URL('../src/site-reset-watch.js',import.meta.url),'utf8');
-    const query=implementation.match(/`(INSERT OR IGNORE INTO post_deliveries\(post_id,guild_id,kind,channel_id,content,message_id\)[\s\S]*?)`/)[1]
-      .replace('$'+'{guard}',implementation.match(/const guard='(EXISTS[^']+)'/)[1]);
+    const insert=implementation.match(/`(INSERT(?: OR IGNORE)? INTO post_deliveries\(post_id,guild_id,kind,channel_id,content,message_id\)[\s\S]*?)`/);
+    assert.ok(insert,'정정 대상 등록 쿼리를 찾을 수 있어야 한다');
+    const query=insert[1].replace('$'+'{guard}',implementation.match(/const guard='(EXISTS[^']+)'/)[1]);
     const key='site:regular:77';
     await db.prepare("UPDATE site_reset_state SET claim_token='active' WHERE id=1").run();
     await db.prepare(`WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<50000)
@@ -107,5 +108,11 @@ try{
     }
     const {results}=await db.prepare("SELECT message_id FROM post_deliveries WHERE kind='site-correction' AND post_id=? ORDER BY guild_id").bind(key).all();
     assert.deepEqual(results.map(r=>r.message_id),['770','771','772','773']);
+    await db.prepare("UPDATE post_deliveries SET phase='cancelled',last_error='correction_reversed' WHERE kind='site-correction' AND post_id=? AND message_id='770'").bind(key).run();
+    for(const [token,expected] of [['expired',0],['active',1],['active',0]]){
+      const {meta}=await db.prepare(query).bind('new correction',key,token).run();
+      assert.equal(meta.changes,expected);
+      assert.ok(meta.rows_read<100,`복원 후 정정 쿼리 읽기 ${meta.rows_read}행`);
+    }
   });
 }finally{globalThis.fetch=original;await mf.dispose();}

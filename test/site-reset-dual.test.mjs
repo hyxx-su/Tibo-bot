@@ -160,3 +160,35 @@ test('발표 시각이 다른 직접 기록과 관측만 남으면 세 번 확�
   assert.deepEqual(sent.map(m=>m.method),['POST','PATCH']);
   assert.match(sent[1].path,/\/messages\/301$/);
 });
+
+test('수동 복원 이후 실제 철회가 확인되면 원래 ID를 한 번만 다시 정정한다',async t=>{
+  const {db,feeds,sent,tick,save,record}=await fixture(t);
+  const current=timeline(start-60000),key='site:regular:'+current.id;
+  await save(current);feeds.primary.push(primary(current));await tick();
+  await db.prepare("INSERT INTO post_deliveries(post_id,guild_id,kind,channel_id,message_id,content,phase,last_error) VALUES(?,'11','site-correction','22','301','previous','cancelled','correction_reversed')")
+    .bind(key).run();
+  await tick();assert.equal(sent.length,1);
+  feeds.primary=[primary(old)];
+  await tick();await tick();assert.equal(sent.length,1);
+  await tick();await tick();
+  assert.equal((await record(current)).verification,'retracted');
+  assert.deepEqual(sent.map(m=>m.method),['POST','PATCH']);
+  assert.match(sent[1].path,/\/channels\/22\/messages\/301$/);
+  assert.match(sent[1].body.embeds[0].title,/정정/);
+  const row=await db.prepare("SELECT phase,last_error,message_id FROM post_deliveries WHERE post_id=? AND kind='site-correction'").bind(key).first();
+  assert.deepEqual(row,{phase:'done',last_error:null,message_id:'301'});
+});
+
+test('메시지 또는 채널이 다르거나 다른 이유로 취소한 기록은 정정에 다시 쓰지 않는다',async t=>{
+  const {db,feeds,sent,tick,save}=await fixture(t);
+  const current=timeline(start-60000),key='site:regular:'+current.id;
+  await save(current);feeds.primary.push(primary(current));await tick();
+  await db.prepare("INSERT INTO post_deliveries(post_id,guild_id,kind,channel_id,message_id,content,phase,last_error) VALUES(?,'11','site-correction','22','999','previous','cancelled','correction_reversed')")
+    .bind(key).run();
+  feeds.primary=[primary(old)];
+  await tick();await tick();await tick();assert.equal(sent.length,1);
+  await db.prepare("UPDATE post_deliveries SET channel_id='23',message_id='301' WHERE post_id=? AND kind='site-correction'").bind(key).run();
+  await tick();assert.equal(sent.length,1);
+  await db.prepare("UPDATE post_deliveries SET channel_id='22',last_error=NULL WHERE post_id=? AND kind='site-correction'").bind(key).run();
+  await tick();assert.equal(sent.length,1);
+});
