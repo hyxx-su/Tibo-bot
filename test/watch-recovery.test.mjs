@@ -103,6 +103,20 @@ try{
     assert.equal((await delivery()).message_id,'9001');assert.equal((await delivery()).phase,'done');assert.equal((await row()).phase,'done');
     assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM post_deliveries').first()).n,1);
   });
+  await test('503이 열 번 반복돼도 7일 안이면 기존 글을 보완하고 기한 이후에는 추가 호출을 예약하지 않는다',async()=>{
+    await reset();failure=503;await postJob('link');await send();
+    const now=Date.now(),day=86400000,error={code:'analysis_http_503'};
+    const active=analysisRetryPolicy({attempts:9,discovered_at:now-4*day},error,now);
+    assert.deepEqual([active.terminal,active.recovery,active.delaySeconds],[false,true,86400]);
+    assert.equal(analysisRetryPolicy({attempts:9,discovered_at:now-6*day-1},error,now).terminal,true);
+    assert.equal(analysisRetryPolicy({attempts:9},error,now).terminal,true);
+    await db.prepare('UPDATE watched_posts SET attempts=9,next_attempt=0,discovered_at=?').bind(now-4*day).run();
+    await postJob('analyze');
+    assert.equal((await row()).phase,'analyze');
+    failure=0;await db.prepare('UPDATE watched_posts SET next_attempt=0').run();await postJob('analyze');await send();
+    assert.deepEqual(calls.filter(c=>c.kind==='discord').map(c=>c.method),['POST','PATCH']);
+    assert.equal((await delivery()).message_id,'9001');
+  });
   await test('장기 복구도 일일 예산을 초과해 모델을 호출하지 않는다',async()=>{
     await reset();failure=503;await postJob('link');await send();
     await db.prepare('UPDATE watched_posts SET attempts=6,next_attempt=0').run();await db.prepare('UPDATE analysis_budget SET calls=100').run();
