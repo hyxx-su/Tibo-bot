@@ -43,7 +43,7 @@ test('기본 목록 전체 장애에도 빠진 글을 한 번만 저장하고 �
   const mf=new Miniflare({modules:true,script:'export default {}',compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),d1Databases:['DB']});
   t.after(()=>mf.dispose());
   const db=await mf.getD1Database('DB');
-  for(const name of ['0001_watch','0002_thread_context','0003_guild_channels','0004_site_resets','0005_site_reset_verification','0006_notification_channels','0009_outage_recovery']){
+  for(const name of ['0001_watch','0002_thread_context','0003_guild_channels','0004_site_resets','0005_site_reset_verification','0006_notification_channels','0007_x_news','0009_outage_recovery']){
     const sql=await readFile(new URL('../migrations/'+name+'.sql',import.meta.url),'utf8');
     await db.batch(sql.split(';').filter(s=>s.trim()).map(s=>db.prepare(s)));
   }

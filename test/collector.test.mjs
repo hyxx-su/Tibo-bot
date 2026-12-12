@@ -22,7 +22,7 @@ const urls=[];
 const mf=new Miniflare({
   modulesRoot:root,compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),
   modules:[{type:'ESModule',path:root+'collector-fixture.mjs',contents:entry},
-    ...['collector','input','reset-time'].map(name=>({type:'ESModule',path:root+name+'.js'}))],
+    ...['collector','gemini-retry','tibo-feed','input','reset-time'].map(name=>({type:'ESModule',path:root+name+'.js'}))],
   outboundService:async(request)=>{
     const url=new URL(request.url);urls.push(url);
     if(scenario.startsWith('fallback-')&&url.hostname==='nitter.mie.foundation'){

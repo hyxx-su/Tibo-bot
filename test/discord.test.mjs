@@ -41,6 +41,7 @@ const setupDb=await mf.getD1Database('DB');
 await setupDb.batch((await readFile(new URL('../migrations/0001_watch.sql',import.meta.url),'utf8')).split(';').map(s=>s.trim()).filter(Boolean).map(s=>setupDb.prepare(s)));
 await setupDb.batch((await readFile(new URL('../migrations/0003_guild_channels.sql',import.meta.url),'utf8')).split(';').map(s=>s.trim()).filter(Boolean).map(s=>setupDb.prepare(s)));
 await setupDb.batch((await readFile(new URL('../migrations/0006_notification_channels.sql',import.meta.url),'utf8')).split(';').map(s=>s.trim()).filter(Boolean).map(s=>setupDb.prepare(s)));
+await setupDb.batch((await readFile(new URL('../migrations/0007_x_news.sql',import.meta.url),'utf8')).split(';').map(s=>s.trim()).filter(Boolean).map(s=>setupDb.prepare(s)));
 const base={type:2,application_id:'1',guild_id:'2',channel_id:'3',id:'9001',member:{permissions:'32'},token:'synthetic-interaction-token',data:{name:'검증'}};
 async function signed(raw,overrides={}){
   const timestamp=overrides['X-Signature-Timestamp']??String(Math.floor(Date.now()/1000));

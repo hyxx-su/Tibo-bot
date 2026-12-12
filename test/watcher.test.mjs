@@ -58,6 +58,7 @@ await db.batch(schema.split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>d
 await db.prepare(await readFile(new URL('../migrations/0002_thread_context.sql',import.meta.url),'utf8')).run();
 await db.batch((await readFile(new URL('../migrations/0003_guild_channels.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
 await db.batch((await readFile(new URL('../migrations/0006_notification_channels.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
+await db.batch((await readFile(new URL('../migrations/0007_x_news.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
 await db.batch((await readFile(new URL('../migrations/0009_outage_recovery.sql',import.meta.url),'utf8')).split(';').map(sql=>sql.trim()).filter(Boolean).map(sql=>db.prepare(sql)));
 async function waitFor(fn){const end=Date.now()+10000;while(Date.now()<end){if(await fn())return;await new Promise(resolve=>setTimeout(resolve,30));}throw new Error('Watch fixture timed out');}
 const row=id=>db.prepare('SELECT * FROM watched_posts WHERE id=?').bind(id).first();
@@ -104,6 +105,8 @@ try{
   await test('수집원 장애 중에도 이미 저장된 전송 작업을 복구한다',async()=>{
     await db.prepare("INSERT INTO watched_posts (id,body,published_at,phase,discovered_at) VALUES ('106','저장된 합성 글','Oct 25, 2026 · 12:00 PM UTC','link',0)").run();
     sourceStatus=429;await poll();await waitFor(async()=>await settled('106'));await waitFor(async()=>(await db.prepare('SELECT last_error FROM watch_state WHERE id=1').first()).last_error==='poll_failed');await waitPoll();sourceStatus=200;
+    assert.equal((await db.prepare("SELECT count(*) n FROM news_source_leases WHERE day='timeline' AND lease_until>?").bind(Date.now()).first()).n,2);
+    await db.prepare("UPDATE news_source_leases SET lease_until=0 WHERE day='timeline'").run();
   });
   await test('첫 페이지가 모두 새 글이면 다음 페이지도 수집한다',async()=>{
     posts=[{id:'108',text:'합성 새 글 108'},{id:'107',text:'합성 새 글 107'}];nextPage=[{id:'106',text:'저장된 합성 글'},{id:'105',text:'Codex usage limits will reset tomorrow at 9am PT.'}];
