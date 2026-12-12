@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {Miniflare,Log,LogLevel} from 'miniflare';
 import {readFile} from 'node:fs/promises';
-import {collectTimelinePage,profileTimeline} from '../src/collector.js';
+import {collectTimelinePage,compareTiboHead,profileTimeline} from '../src/collector.js';
 
 const at=Date.UTC(2025,3,2,14);
 const tweet=(n,author='desk',text='A new feature')=>{
@@ -100,4 +100,55 @@ test('검증된 고유 ID로 조회하고 핸들 변경·재사용은 다른 경
   await assert.rejects(read(null,{profileId:'1234'}),{code:'profile_mismatch'});
   await assert.rejects(read(null,{profileId:'1234?x'}),/Invalid X profile ID/);
   assert.equal(calls.length,3);
+});
+
+test('보조 미러 장애 시 RSS에서 비교 구간 안의 최근 누락 ID만 가져온다',async t=>{
+  const post=n=>tweet(n,'thsottiaux');
+  const main={source:profileTimeline,posts:[post(9),post(-180000)]};
+  const calls=[];
+  t.mock.method(Date,'now',()=>at+10000);
+  const items=[post(9),post(5),post(5),post(11),post(-175000),tweet(3,'other')].map(p=>
+    '<item><link>'+p.url+'</link><guid isPermaLink="true">'+p.url+'</guid><pubDate>'+
+    new Date(p.created_timestamp*1000).toUTCString()+'</pubDate><description><![CDATA[<p>RSS only</p>]]></description></item>').join('');
+  t.mock.method(globalThis,'fetch',async url=>{
+    calls.push(url.hostname);
+    if(url.hostname==='fxtwitter.com')return new Response('<rss><channel><link>https://fxtwitter.com/thsottiaux?with_replies=true</link>'+items+'</channel></rss>');
+    return new Response(null,{status:429});
+  });
+  assert.deepEqual(await compareTiboHead(main),{posts:[],candidateIds:[post(5).id]});
+  assert.deepEqual(calls,['teapawt.org','nitter.mie.foundation','fxtwitter.com']);
+  main.posts=[post(9),post(6)];
+  assert.deepEqual(await compareTiboHead(main),{posts:[],candidateIds:[]});
+  calls.length=0;
+  main.posts=[{...post(9),pinned:true},{...post(6),threadParent:true}];
+  assert.deepEqual(await compareTiboHead(main),{posts:[],candidateIds:[]});
+  assert.equal(calls.length,0);
+});
+
+test('보조 RSS의 429는 FX 기본 대기 시간을 따르며 명시한 Retry-After는 다른 계정도 지킨다',async t=>{
+  const mf=new Miniflare({modules:true,script:'export default {}',compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),d1Databases:['DB']});
+  t.after(()=>mf.dispose());
+  const db=await mf.getD1Database('DB');
+  const sql=await readFile(new URL('../migrations/0007_x_news.sql',import.meta.url),'utf8');
+  await db.batch(sql.split(';').filter(s=>s.trim()).map(s=>db.prepare(s)));
+  let now=at+10000,retry;
+  t.mock.method(Date,'now',()=>now);
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async url=>{
+    calls.push(url.hostname);
+    if(url.origin===profileTimeline)return json([tweet(1)]);
+    return new Response(null,{status:429,headers:retry?{'Retry-After':retry}:{}});
+  });
+  const main={source:profileTimeline,posts:[tweet(2,'thsottiaux')]};
+  await assert.rejects(compareTiboHead(main,db));
+  now+=5000;
+  assert.equal((await read(null,{db})).source,profileTimeline);
+  retry='120';
+  await assert.rejects(compareTiboHead(main,db));
+  const before=calls.length;
+  now+=119000;
+  await assert.rejects(read(null,{db}));
+  assert.equal(calls.length,before);
+  now+=1000;
+  assert.equal((await read(null,{db})).source,profileTimeline);
 });

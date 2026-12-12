@@ -84,3 +84,62 @@ test('보조 목록 중 하나가 끊겨도 예정 원문의 ID를 찾고 잘못
   scheduled.source.type='x_post';scheduled.source.author='other';assert.deepEqual(await tiboFeedIds(now),[]);
   status.meta.generated_at=stamp(20);await assert.rejects(tiboFeedIds(now));
 });
+
+test('핸들이 같아도 설정된 작성자 ID가 다르거나 누락되면 피드 후보를 거부한다',async t=>{
+  let author=tweet.author;
+  t.mock.method(globalThis,'fetch',async u=>Response.json(u.includes('publish.x.com')?embed:{tweet:{...tweet,author}}));
+  assert.equal(await verifiedTiboPost(id,undefined,'1234'),null);
+  author={...tweet.author,id:'4321'};
+  assert.equal(await verifiedTiboPost(id,undefined,'1234'),null);
+  author.id='1234';
+  assert.equal((await verifiedTiboPost(id,undefined,'1234')).id,id);
+});
+
+for(const site of ['disabled','unavailable','duplicate']){
+  await test('보조 미러 429 후 원문과 답글 대상을 한 번만 복구하고 기준점을 보존한다 ('+site+')',async t=>{
+    const mf=new Miniflare({modules:true,script:'export default {}',compatibilityDate:'2026-07-30',log:new Log(LogLevel.ERROR),d1Databases:['DB']});
+    t.after(()=>mf.dispose());
+    const db=await mf.getD1Database('DB');
+    for(const name of ['0001_watch','0002_thread_context','0003_guild_channels','0004_site_resets','0005_site_reset_verification','0006_notification_channels','0007_x_news','0009_outage_recovery']){
+      const sql=await readFile(new URL('../migrations/'+name+'.sql',import.meta.url),'utf8');
+      await db.batch(sql.split(';').filter(s=>s.trim()).map(s=>db.prepare(s)));
+    }
+    const author={...tweet.author,id:'1234'};
+    const main=n=>({...tweet,author,type:'status',id:snow(n),url:url.replace(id,snow(n)),created_timestamp:(now-n*60000)/1000});
+    const parent={...main(6),text:'Parent',author:{screen_name:'other'},url:main(6).url.replace('thsottiaux','other')};
+    const reply={...tweet,author,text:'@other New feature',replying_to:'other',replying_to_status:parent.id};
+    const jobs=[],calls=[];
+    const env={DB:db,WATCH_ENABLED:'true',NITTER_BASE_URL:'https://api.fxtwitter.com',X_PROFILE_IDS:{thsottiaux:author.id},
+      SITE_RESETS_ENABLED:site==='disabled'?'false':'true',PROBE_JOBS:{async sendBatch(batch){jobs.push(...batch);}}};
+    await db.prepare("UPDATE watch_state SET baseline_id=?,high_water_id=? WHERE id=1").bind(snow(8),snow(2)).run();
+    await db.prepare("INSERT INTO watched_posts (id,body,published_at,phase,discovered_at) VALUES(?,?,?,'done',?)").bind(snow(2),'Known',stamp(2),now).run();
+    t.mock.method(Date,'now',()=>now);
+    t.mock.method(globalThis,'fetch',async u=>{
+      const {hostname,pathname}=new URL(u);
+      calls.push(hostname);
+      if(hostname==='api.fxtwitter.com'){
+        if(pathname.startsWith('/2/profile/'))return Response.json({code:200,results:[main(2),main(8)]});
+        return Response.json({tweet:pathname.endsWith(parent.id)?parent:reply});
+      }
+      if(hostname==='fxtwitter.com')return new Response('<rss><channel><link>https://fxtwitter.com/thsottiaux?with_replies=true</link>'+
+        '<item><link>'+url+'</link><guid isPermaLink="true">'+url+'</guid><pubDate>'+new Date(stamp(4)).toUTCString()+
+        '</pubDate><description><![CDATA[<p>Wrong RSS body</p>]]></description></item></channel></rss>');
+      if(hostname==='codex-reset.com'&&site==='duplicate')return Response.json(feed);
+      if(hostname==='publish.x.com')return Response.json(embed);
+      return new Response(null,{status:429});
+    });
+    const poll=()=>processWatchJob({body:{kind:'watch-poll',scheduledTime:now},ack(){}},env);
+    await poll();
+    assert.equal(jobs.filter(j=>j.body.postId===id).length,1);
+    const row=await db.prepare('SELECT body,context_json FROM watched_posts WHERE id=?').bind(id).first();
+    assert.equal(row.body,reply.text);
+    assert.equal(JSON.parse(row.context_json)[0].id,parent.id);
+    await poll();
+    assert.equal(calls.filter(h=>h==='publish.x.com').length,1);
+    assert.equal(calls.filter(h=>h==='teapawt.org').length,1);
+    assert.equal(calls.includes('codex-reset.com'),site!=='disabled');
+    assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM watched_posts').first()).n,2);
+    const state=await db.prepare('SELECT high_water_id,last_error FROM watch_state').first();
+    assert.equal(state.high_water_id,snow(2));assert.equal(state.last_error,null);
+  });
+}
