@@ -110,3 +110,20 @@ test('사용량 재충전 문장의 부정과 조건 및 대상 제한을 완료
     assert.equal(checked.verification==='verified',expected,text);
   }
 });
+
+test('landed 완료문은 실제 초기화가 주어일 때만 사이트의 실행 기록과 연결한다',()=>{
+  for(const sourceType of ['x_post','timeline_x']){
+    for(const text of ['Reset landed.','Happy Nova 2.1 day. Reset landed.','The reset has just landed!']){
+      for(const evidence of ['landed',text]){
+        const result=verifySiteReset({...event,sourceType},{...post,text},{...completed,evidence});
+        assert.equal(result.verification,'verified',evidence);
+      }
+    }
+    for(const text of ['The reset landed?','If the reset landed, let me know.','The reset has not landed.',
+      'Reset landed yesterday.','Reset landed for some accounts.','Reset landed. Only for Pro.',
+      'Reset landed. Still propagating.','A new model landed. Reset lands by 9pm PST.','A password reset landed.']){
+      const result=verifySiteReset({...event,sourceType},{...post,text},{...completed,evidence:'landed'});
+      assert.equal(result.verification,'pending',text);
+    }
+  }
+});

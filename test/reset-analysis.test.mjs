@@ -91,6 +91,24 @@ try{
     const saved=result;result={status:'completed',summary_ko:'완료 안내입니다.',evidence:'Earlier reset completed.',time_expression:''};
     await assert.rejects(()=>analyzeReset({GEMINI_API_KEY:'fixture'},{...post,text:'Not yet.',context:[{id:'1',text:'Earlier reset completed.',date:post.date}]}),/Current post evidence/);result=saved;
   });
+  await test('축하 인사 뒤의 Reset landed는 완료이며 인사한 모델에만 적용됐다고 요약하지 않는다',async()=>{
+    const current={...post,text:'Happy Nova 2.1 day. Reset landed.',context:[
+      {id:'1',author:'thsottiaux',relation:'quote',text:'Usage reset lands by 9pm PST.',date:post.date},
+    ]};
+    const saved=result;
+    result={status:'completed',reset_type:'regular',type_evidence:'Usage reset',evidence:'Reset landed.',time_expression:'by 9pm PST',
+      title_ko:'Nova 2.1의 한도 초기화',title_evidence:['Reset landed.'],
+      summary_items:[{text:'Nova 2.1만 초기화했습니다.',evidence:['Reset landed.']}]};
+    try{
+      const analysis=await analyzeReset({GEMINI_API_KEY:'fixture'},current);
+      assert.equal(analysis.status,'completed');assert.equal(analysis.time,null);
+      assert.equal(analysis.title_ko,'사용량 초기화 완료');
+      assert.deepEqual(analysis.summary_evidence,[{text:analysis.summary_ko,quotes:[current.text]}]);
+      assert.match(analysis.summary_ko,/Happy Nova 2\.1 day/);
+      assert.doesNotMatch(resetNotification(current,analysis),/예정 시각|Nova 2\.1[의만]/);
+      assert.equal(analysis.metrics.calls,1);
+    }finally{result=saved;}
+  });
   await test('진행 공지를 완료로 표시하거나 인용한 과거 기한을 현재 시각으로 표시하지 않는다',async()=>{
     const saved=result;result={status:'in_progress',summary_ko:'Tibo가 초기화 반영 진행 중이라고 안내했습니다.',evidence:'Still propagating.',time_expression:'By midnight PST'};
     const current={id:'125',date:'Oct 25, 2026 · 6:06 AM UTC',text:'Still propagating.',context:[{id:'124',text:'By midnight PST',date:'Oct 25, 2026 · 3:40 AM UTC'}]};
