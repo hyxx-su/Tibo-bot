@@ -15,10 +15,19 @@ async function dispatchPending(env) {
   if(jobs.length)await env.PROBE_JOBS.sendBatch(jobs);
 }
 
-async function checkTiboFeed(env,now) {
+async function checkTiboFeed(env,now,rssIds) {
   const state=await env.DB.prepare('SELECT baseline_id FROM watch_state WHERE id=1').first();
   if(!state?.baseline_id)return;
-  const ids=(await tiboFeedIds(now)).filter(id=>BigInt(id)>BigInt(state.baseline_id));
+  let siteIds=[];
+  if(env.SITE_RESETS_ENABLED==='true'){
+    try{siteIds=await tiboFeedIds(now);}
+    catch(error){
+      if(!rssIds.length)throw error;
+      log({event:'watch-feed-check-failed'});
+    }
+  }
+  // 사이트와 RSS에 같은 글이 있더라도 조회 예산과 검증 순서를 한 번만 사용한다.
+  const ids=[...new Set([...siteIds,...rssIds])].filter(id=>BigInt(id)>BigInt(state.baseline_id));
   if(!ids.length)return;
   const {results}=await env.DB.prepare('SELECT id FROM watched_posts WHERE id IN (SELECT value FROM json_each(?))')
     .bind(JSON.stringify(ids)).all();
@@ -30,7 +39,7 @@ async function checkTiboFeed(env,now) {
   for(const id of missing.slice(offset).concat(missing.slice(0,offset)).slice(0,4)){
     if(signal.aborted)break;
     try{
-      const post=await verifiedTiboPost(id,signal);
+      const post=await verifiedTiboPost(id,signal,env.X_PROFILE_IDS?.thsottiaux);
       if(post)posts.push(post);
     }catch{continue;}
   }
@@ -44,6 +53,7 @@ async function poll(env,job) {
   const token=crypto.randomUUID();
   const state=await acquirePoll(env.DB,Date.now(),token);
   if(!state)return;
+  let rssIds=[];
   try{
     await seedLegacyGuild(env);
     await dispatchPending(env);
@@ -85,11 +95,12 @@ async function poll(env,job) {
       log({event:'watch-poll',source:page.source,baseline:result.baseline,added:result.added,more:Boolean(more)});
       if(!more){
         if(step===0&&!pending&&!result.baseline&&!result.added&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
-          let extra=[];
+          let extra;
           try{extra=await compareTiboHead(page,env.DB);}
           catch{log({event:'watch-head-check-failed'});}
-          if(extra.length){
-            const checked=await recordPage(env.DB,extra,Date.now(),false);
+          rssIds=extra?.candidateIds??[];
+          if(extra?.posts.length){
+            const checked=await recordPage(env.DB,extra.posts,Date.now(),false);
             log({event:'watch-head-check',added:checked.added});
           }
         }
@@ -102,8 +113,8 @@ async function poll(env,job) {
     throw new Error('Watch poll failed');
   }finally{
     // 기본 목록의 직접 연결 문맥을 먼저 저장하고, 실패했을 때도 보조 목록과 대기열은 유지한다.
-    if(env.SITE_RESETS_ENABLED==='true'&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
-      try{if(await checkTiboFeed(env,Date.now()))await dispatchPending(env);}
+    if(rssIds.length||(env.SITE_RESETS_ENABLED==='true'&&new Date(job.scheduledTime).getUTCMinutes()%5===0)){
+      try{if(await checkTiboFeed(env,Date.now(),rssIds))await dispatchPending(env);}
       catch{log({event:'watch-feed-check-failed'});}
     }
     await env.DB.prepare('UPDATE watch_state SET poll_lease_until=0,poll_token=NULL WHERE id=1 AND poll_token=?').bind(token).run();

@@ -221,7 +221,8 @@ async function readSources(sources,cursor,author,options) {
       if(error.code==='profile_mismatch')throw error;
       failure=error;
       if(error.rateLimit===undefined)continue;
-      const delay=parseRetryAfter(error.rateLimit,Date.now(),7*86400)||(source===profileTimeline?5:300);
+      // FX의 두 경로는 같은 대기를 공유한다. 보조 RSS의 헤더 없는 429에 HTML 미러의 5분을 적용하지 않는다.
+      const delay=parseRetryAfter(error.rateLimit,Date.now(),7*86400)||(provider===profileTimeline?5:300);
       limits.push(delay);
       if(db)await db.prepare("INSERT INTO news_source_leases VALUES('timeline',?,?) ON CONFLICT(day,author) DO UPDATE SET lease_until=max(lease_until,excluded.lease_until)")
         .bind(provider,Date.now()+delay*1000).run();
@@ -247,12 +248,24 @@ export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null
 }
 
 export async function compareTiboHead(page,db) {
-  if(page.source===independentTimeline)return [];
   const visible=page.posts.filter(post=>!post.pinned&&!post.threadParent);
-  const oldest=visible.reduce((min,post)=>min===null||BigInt(post.id)<min?BigInt(post.id):min,null);
+  if(!visible.length||page.source===independentTimeline)return {posts:[],candidateIds:[]};
+  const oldest=visible.reduce((min,post)=>BigInt(post.id)<min?BigInt(post.id):min,BigInt(visible[0].id));
   const ids=new Set(visible.map(post=>post.id));
-  const alternative=await readSources([independentTimeline],null,tibo,{db});
-  return alternative.posts.filter(post=>!post.pinned&&BigInt(post.id)>=(oldest??0n)&&!ids.has(post.id));
+  // 기본 목록에서 이미 시도한 경로를 반복하지 않는다. 중간에 늦게 보이는 답글도 비교 대상이다.
+  const sources=[independentTimeline];
+  if(page.source===profileTimeline||page.source===profileFeed)sources.push(timelineSources[0]);
+  if(page.source===profileTimeline)sources.push(profileFeed);
+  const alternative=await readSources(sources,null,tibo,{db,highWater:oldest});
+  const extra=alternative.posts.filter(post=>!post.pinned&&BigInt(post.id)>=oldest&&!ids.has(post.id));
+  if(!alternative.snapshot)return {posts:extra,candidateIds:[]};
+  // RSS에는 답글 대상이 없으므로 원문 대조를 거칠 최근 ID만 넘긴다.
+  const now=Date.now();
+  const candidateIds=extra.filter(post=>{
+    const age=now-Date.parse(post.date);
+    return age>=0&&age<=48*3600000;
+  }).map(post=>post.id);
+  return {posts:[],candidateIds};
 }
 
 export async function collectLatestPost(baseUrl,db,profileId) {

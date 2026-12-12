@@ -65,7 +65,7 @@ function plain(text){
   return text.replace(/https?:\/\/\S+|pic\.twitter\.com\/\w+/g,'').replace(/\s+/g,' ').trim();
 }
 
-export async function verifiedTiboPost(id,signal){
+export async function verifiedTiboPost(id,signal,profileId){
   if(!validId(id))return null;
   const url=original(id);
   const embed=await json('https://publish.x.com/oembed?url='+encodeURIComponent(url)+'&omit_script=true',signal);
@@ -75,6 +75,7 @@ export async function verifiedTiboPost(id,signal){
   const visible=plain(body.replace(/<br\s*\/?>/gi,' ').replace(/<[^>]*>/g,'')
     .replaceAll('&#39;',"'").replaceAll('&quot;','"').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&'));
   const {tweet}=await json('https://api.fxtwitter.com/'+account+'/status/'+id,signal);
+  if(profileId&&tweet?.author?.id!==profileId)return null;
   const post=profilePost(tweet,account,id);
   if(!post||!visible)return null;
   const parent=tweet.replying_to?.toLowerCase(),parentId=tweet.replying_to_status;
