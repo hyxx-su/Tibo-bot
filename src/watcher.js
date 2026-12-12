@@ -37,17 +37,15 @@ async function checkTiboFeed(env,now) {
   // 일부 글만 담긴 피드이므로 기본 목록의 기준점, 복구 커서, 성공 시각은 건드리지 않는다.
   const added=posts.length?(await recordPage(env.DB,posts,now,false)).added:0;
   log({event:'watch-feed-check',candidates:missing.length,verified:posts.length,added});
+  return added;
 }
 
 async function poll(env,job) {
   const token=crypto.randomUUID();
-  if(!await acquirePoll(env.DB,Date.now(),token))return;
+  const state=await acquirePoll(env.DB,Date.now(),token);
+  if(!state)return;
   try{
     await seedLegacyGuild(env);
-    if(env.SITE_RESETS_ENABLED==='true'&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
-      try{await checkTiboFeed(env,Date.now());}
-      catch{log({event:'watch-feed-check-failed'});}
-    }
     await dispatchPending(env);
     const setupJobs=await pendingSetupJobs(env.DB,Date.now());
     if(setupJobs.length)await env.PROBE_JOBS.sendBatch(setupJobs);
@@ -55,7 +53,7 @@ async function poll(env,job) {
     // 기준점은 마지막 페이지까지 저장한 뒤 이동한다. 중간에 중단되면 동일 페이지를 다시 읽어도 글 ID로 중복 제거된다.
     for(let step=0;step<2;step++){
       let page;
-      try{page=await collectTimelinePage(env.NITTER_BASE_URL,pending?.cursor);}
+      try{page=await collectTimelinePage(env.NITTER_BASE_URL,pending?.cursor,undefined,{db:env.DB,highWater:state.high_water_id});}
       catch(error){
         if(pending && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message)){
           await env.DB.prepare('DELETE FROM tibo_page_recovery WHERE cursor=? AND EXISTS(SELECT 1 FROM watch_state WHERE id=1 AND poll_token=?)').bind(pending.cursor,token).run();
@@ -64,7 +62,9 @@ async function poll(env,job) {
       }
       const result=await recordPage(env.DB,page.posts,Date.now(),false);
       const newest=page.posts.reduce((max,p)=>BigInt(p.id)>BigInt(max)?p.id:max,pending?.newest??result.cutoff);
-      const tail=page.posts.filter(p=>!p.pinned).at(-1);
+      const tail=page.posts.filter(p=>!p.pinned&&!p.threadParent).at(-1);
+      // RSS에는 다음 장이 없다. 이전 확인 지점까지 이어지지 않으면 새 글만 저장하고 복구를 계속한다.
+      if(page.snapshot&&!result.baseline&&(!tail||BigInt(tail.id)>BigInt(result.cutoff)))throw new Error('Timeline gap');
       const more=!result.baseline&&page.nextCursor&&(!tail||BigInt(tail.id)>BigInt(result.cutoff));
       if(more && page.nextCursor===pending?.cursor){
         await env.DB.prepare('DELETE FROM tibo_page_recovery WHERE cursor=? AND EXISTS(SELECT 1 FROM watch_state WHERE id=1 AND poll_token=?)').bind(pending.cursor,token).run();
@@ -82,11 +82,11 @@ async function poll(env,job) {
           env.DB.prepare('UPDATE watch_state SET high_water_id=?,last_success=?,last_error=NULL WHERE id=1 AND poll_token=?').bind(newest,Date.now(),token),
         ]);
       }
-      log({event:'watch-poll',baseline:result.baseline,added:result.added,more:Boolean(more)});
+      log({event:'watch-poll',source:page.source,baseline:result.baseline,added:result.added,more:Boolean(more)});
       if(!more){
         if(step===0&&!pending&&!result.baseline&&!result.added&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
           let extra=[];
-          try{extra=await compareTiboHead(page);}
+          try{extra=await compareTiboHead(page,env.DB);}
           catch{log({event:'watch-head-check-failed'});}
           if(extra.length){
             const checked=await recordPage(env.DB,extra,Date.now(),false);
@@ -101,6 +101,11 @@ async function poll(env,job) {
     await env.DB.prepare('UPDATE watch_state SET last_error=? WHERE id=1 AND poll_token=?').bind('poll_failed',token).run();
     throw new Error('Watch poll failed');
   }finally{
+    // 기본 목록의 직접 연결 문맥을 먼저 저장하고, 실패했을 때도 보조 목록과 대기열은 유지한다.
+    if(env.SITE_RESETS_ENABLED==='true'&&new Date(job.scheduledTime).getUTCMinutes()%5===0){
+      try{if(await checkTiboFeed(env,Date.now()))await dispatchPending(env);}
+      catch{log({event:'watch-feed-check-failed'});}
+    }
     await env.DB.prepare('UPDATE watch_state SET poll_lease_until=0,poll_token=NULL WHERE id=1 AND poll_token=?').bind(token).run();
   }
 }
@@ -177,7 +182,7 @@ async function processPost(env,job) {
 
 async function replayPost(env,postId) {
   if(!/^\d{1,20}$/.test(postId??''))throw new Error('Invalid replay post');
-  const page=await collectTimelinePage(env.NITTER_BASE_URL);
+  const page=await collectTimelinePage(env.NITTER_BASE_URL,null,undefined,{db:env.DB});
   const post=page.posts.find(post=>post.id===postId);
   if(!post)throw new Error('Replay post not on current timeline');
   // 계정 관리 권한이 필요한 Queue에서 지정한 실제 글만 재수집한다. 완료 이력은 덮어쓰지 않는다.
@@ -209,9 +214,9 @@ async function reviewBankedPost(env,postId) {
 
 async function reanalyzePost(env,postId) {
   if(!/^\d{1,20}$/.test(postId??''))throw new Error('Invalid reanalysis post');
-  const page=await collectTimelinePage(env.NITTER_BASE_URL);
-  const post=page.posts.find(source=>source.id===postId);
-  if(!post)throw new Error('Reanalysis post not on current timeline');
+  const page=await collectTimelinePage(env.NITTER_BASE_URL,null,undefined,{db:env.DB}).catch(()=>null);
+  const post=page?.posts.find(source=>source.id===postId)??await verifiedTiboPost(postId,AbortSignal.timeout(12000));
+  if(!post)throw new Error('Reanalysis post not verified');
   // 관리자 Queue의 지정 글 한 건만 재분석한다. 기존 링크 메시지를 수정하므로 중복 발송하지 않는다.
   await env.DB.prepare("UPDATE watched_posts SET body=?,published_at=?,context_json=?,phase='analyze',attempts=0,next_attempt=0,last_error=NULL WHERE id=? AND phase='done' AND message_id IS NOT NULL AND reset_message_id IS NULL AND analysis_json IS NULL AND lease_until=0")
     .bind(post.text,post.date,JSON.stringify(post.context??[]),post.id).run();

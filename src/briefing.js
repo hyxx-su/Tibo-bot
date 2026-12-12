@@ -1,4 +1,4 @@
-import {collectTimelinePage} from './collector.js';
+import {collectTimelinePage,profileTimeline} from './collector.js';
 import {readLimitedText,discordPlainText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
 import {geminiRetryAfter,parseRetryAfter} from './gemini-retry.js';
@@ -235,7 +235,9 @@ async function scheduleEdition(env,day,now) {
     accounts.delete(row.author);
     if(row.ready)prepared.add(row.author);
   }
-  const jobs=[...accounts].map(author=>({body:{kind:'brief-account',author,day}}));
+  // 사전 수집을 분산해 공유 프로필 API와 Tibo의 정시 점검이 한꺼번에 몰리지 않게 한다.
+  const jobs=[...accounts].map((author,i)=>({body:{kind:'brief-account',author,day},
+    ...(env.NITTER_BASE_URL===profileTimeline?{delaySeconds:5*(i+1)}:{})}));
   // 늦은 회차도 마지막 계정 완료 시 깨어나므로 미완료 구독에는 발송 작업이 필요 없다.
   const sendRoutes=routes.filter(row=>row.accounts.split(',').every(a=>prepared.has(a)));
   const delaySeconds=secondsUntil(end);
@@ -286,7 +288,7 @@ async function collectEdition(env,day,author,end,lease) {
     for(let i=0;i<4&&(i===0||Date.now()+60000<lease);i++){
       let page;
       try{page=await collectTimelinePage(env.NITTER_BASE_URL,cursor,author,{
-        allowQuoteOnly:true,ignoreIncompleteBefore:collectionCutoff(end-editionIntervalMs),
+        db:env.DB,allowQuoteOnly:true,ignoreIncompleteBefore:collectionCutoff(end-editionIntervalMs),
       });}
       catch(error){
         if(cursor && /^(?:Post source unavailable: (?:400|404|410)|Post source returned no complete post)$/.test(error.message))
@@ -296,9 +298,11 @@ async function collectEdition(env,day,author,end,lease) {
       const merged=new Map([...posts,...page.posts].map(post=>[post.id,post]));
       posts=briefingCandidates([...merged.values()],author,end).map(({id,author,date,text,context})=>({id,author,date,text:text.slice(0,3000),
         ...(context?.length?{context:context.slice(-2).map(c=>({author:c.author,relation:c.relation,text:c.text.slice(0,600)}))}:{})}));
-      const tail=page.posts.filter(p=>!p.pinned).at(-1);
+      const tail=page.posts.filter(p=>!p.pinned&&!p.threadParent).at(-1);
       const tailTime=tail?(end>=firstPreparedEdition?postTime(tail):publishedTimestamp(tail)):null;
-      const finished=!page.nextCursor||posts.length===12||(tailTime!==null&&tailTime<=collectionCutoff(end-editionIntervalMs));
+      const covered=posts.length===12||(tailTime!==null&&tailTime<=collectionCutoff(end-editionIntervalMs));
+      if(page.snapshot&&!covered)throw new Error('Briefing time range incomplete');
+      const finished=!page.nextCursor||covered;
       if(!finished&&page.nextCursor===cursor){
         await env.DB.prepare('DELETE FROM briefing_source_pages WHERE day=? AND author=? AND '+owns).bind(day,author,...args).run();
         throw new Error('Timeline cursor did not advance');
@@ -396,7 +400,8 @@ export async function processBriefJob(message,env) {
       const fallback=validation?1800:error.status===429?900:300;
       // 수집 경로가 모두 실패했을 때만 적용한다. 한 회차의 여러 계정이 동시에 재시도하지 않게 분산한다.
       const now=Date.now();
-      const wait=limited?Math.max(300,...error.sourceLimits.map(value=>parseRetryAfter(value,now,maxBriefRetrySeconds)))
+      const sourceWait=env.NITTER_BASE_URL===profileTimeline?Math.min:Math.max;
+      const wait=limited?Math.max(60,sourceWait(...error.sourceLimits.map(value=>parseRetryAfter(value,now,maxBriefRetrySeconds))))
         +Math.floor(Math.random()*60):error.retryAfter||fallback;
       const retryAt=Math.max(accountLeaseUntil,now+wait*1000);
       // 큐와 Cron은 같은 임대를 확인한다. 늦게 돌아온 응답이 새 소유자의 만료 시각을 변경하지 않도록 한다.

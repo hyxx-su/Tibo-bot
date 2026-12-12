@@ -52,12 +52,13 @@ export async function tiboFeedIds(now){
   return [...new Set([...(resets??[]),...(radar??[])])];
 }
 
-function source(tweet,author,id){
-  if(!validId(id)||tweet?.id!==id||tweet.author?.screen_name?.toLowerCase()!==author||
+export function profilePost(tweet,author,id){
+  const media=Boolean(tweet?.media?.all?.length);
+  if(!/^[a-z0-9_]{1,15}$/.test(author??'')||!validId(id)||tweet?.id!==id||tweet.author?.screen_name?.toLowerCase()!==author||
     tweet.url?.toLowerCase()!=='https://x.com/'+author+'/status/'+id||tweet.reposted_by||
-    typeof tweet.text!=='string'||!tweet.text.trim()||tweet.text.length>16000||
+    typeof tweet.text!=='string'||/^RT @/i.test(tweet.text)||(!tweet.text.trim()&&!media&&!tweet.quote)||tweet.text.length>16000||
     !(Math.abs(postTime(id)-tweet.created_timestamp*1000)<1000))return null;
-  return {id,author,text:tweet.text,date:new Date(postTime(id)).toISOString()};
+  return {id,author,text:tweet.text,date:new Date(postTime(id)).toISOString(),...(media?{hasMedia:true}:{})};
 }
 
 function plain(text){
@@ -74,8 +75,8 @@ export async function verifiedTiboPost(id,signal){
   const visible=plain(body.replace(/<br\s*\/?>/gi,' ').replace(/<[^>]*>/g,'')
     .replaceAll('&#39;',"'").replaceAll('&quot;','"').replaceAll('&lt;','<').replaceAll('&gt;','>').replaceAll('&amp;','&'));
   const {tweet}=await json('https://api.fxtwitter.com/'+account+'/status/'+id,signal);
-  const post=source(tweet,account,id);
-  if(!post||!visible||/^RT @/i.test(post.text))return null;
+  const post=profilePost(tweet,account,id);
+  if(!post||!visible)return null;
   const parent=tweet.replying_to?.toLowerCase(),parentId=tweet.replying_to_status;
   const reply=/^[a-z0-9_]{1,15}$/.test(parent??'')&&validId(parentId)&&BigInt(parentId)<BigInt(id);
   // X 기본 미리보기는 답글 앞의 수신자 핸들을 숨긴다. 실제 답글일 때만 비교에서 제외한다.
@@ -85,13 +86,13 @@ export async function verifiedTiboPost(id,signal){
   const context=[];
   if(reply){
     const response=await json('https://api.fxtwitter.com/'+parent+'/status/'+parentId,signal).catch(()=>null);
-    const current=source(response?.tweet,parent,parentId);
-    if(current)context.push({...current,relation:'thread'});
+    const current=profilePost(response?.tweet,parent,parentId);
+    if(current?.text.trim())context.push({...current,relation:'thread'});
   }
   const quote=tweet.quote,author=quote?.author?.screen_name?.toLowerCase();
   if(/^[a-z0-9_]{1,15}$/.test(author??'')&&validId(quote.id)&&BigInt(quote.id)<BigInt(id)&&quote.id!==parentId){
-    const current=source(quote,author,quote.id);
-    if(current)context.push({...current,relation:'quote',via:id});
+    const current=profilePost(quote,author,quote.id);
+    if(current?.text.trim())context.push({...current,relation:'quote',via:id});
   }
   return {...post,context};
 }

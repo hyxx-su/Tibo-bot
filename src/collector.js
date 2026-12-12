@@ -1,5 +1,7 @@
 import {readLimitedText} from './input.js';
 import {publishedTimestamp} from './reset-time.js';
+import {profilePost} from './tibo-feed.js';
+import {parseRetryAfter} from './gemini-retry.js';
 const tibo='thsottiaux';
 
 function postReference(href) {
@@ -73,70 +75,181 @@ export async function parseTimeline(response) {
   return (await parseTimelinePage(response)).posts;
 }
 
+export const profileTimeline='https://api.fxtwitter.com';
 const independentTimeline='https://teapawt.org';
 const timelineSources=['https://nitter.mie.foundation',independentTimeline];
+const cursorPrefix='fx:';
+
+const profileFeed='https://fxtwitter.com';
+
+function feedText(value) {
+  // FX의 CDATA에서 본문 문단만 읽는다. 인용 블록과 첨부 파일은 작성자의 발언이 아니다.
+  const entities={amp:'&',quot:'"',lt:'<',gt:'>',apos:"'",'#39':"'",'#x27':"'"};
+  return value.replace(/<br\s*\/?>/gi,'\n').replace(/<[^>]*>/g,'')
+    .replace(/&(amp|quot|lt|gt|apos|#39|#x27);/g,(_,name)=>entities[name]).trim();
+}
+
+function feedPage(body,author) {
+  const [head,...items]=body.split('<item>');
+  if(!head.toLowerCase().includes('<link>'+profileFeed+'/'+author+'?with_replies=true</link>')||
+    !body.trimEnd().endsWith('</channel></rss>')||items.length>200)throw new Error('Invalid profile feed');
+  const posts=new Map();
+  for(const item of items){
+    const url=item.match(/<link>([^<]+)<\/link>/)?.[1];
+    const match=url?.match(/^https:\/\/x\.com\/([a-z0-9_]{1,15})\/status\/(\d{17,20})$/i);
+    if(match?.[1].toLowerCase()!==author)continue;
+    const id=match[2],created=Date.parse(item.match(/<pubDate>([^<]+)<\/pubDate>/)?.[1]);
+    const html=item.match(/<description><!\[CDATA\[([\s\S]*?)\]\]><\/description>/)?.[1];
+    if(!html||!item.includes('<guid isPermaLink="true">'+url+'</guid>')||created>Date.now()+60000)throw new Error('Invalid profile entry');
+    const text=feedText(html.match(/^<p>([\s\S]*?)<\/p>/)?.[1]??'');
+    const quote=html.match(/<blockquote><a href="https:\/\/x\.com\/([a-z0-9_]{1,15})\/status\/(\d{17,20})">([\s\S]*?)<\/a>/i);
+    const media=item.includes('<enclosure ')||html.includes('<img ');
+    const post=profilePost({id,url,author:{screen_name:author},text,created_timestamp:created/1000,
+      media:media?{all:[true]}:null,quote},author,id);
+    if(!post)throw new Error('Post source returned no complete post');
+    if(quote&&BigInt(quote[2])<BigInt(id)){
+      const text=feedText(quote[3]);
+      if(text&&text.length<=16000)post.context=[{id:quote[2],author:quote[1].toLowerCase(),text,relation:'quote',via:id,
+        date:new Date(Number(BigInt(quote[2])>>22n)+1288834974657).toISOString()}];
+    }
+    posts.set(id,post);
+  }
+  return {posts:[...posts.values()].sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1),nextCursor:null};
+}
+
+function profilePage(payload,author) {
+  if(payload?.code!==200||!Array.isArray(payload.results)||payload.results.length>200)throw new Error('Invalid profile timeline');
+  const byId=new Map();
+  const threads=new Set();
+  for(const tweet of payload.results){
+    if(tweet?.type!=='status'||tweet.reposted_by)continue;
+    const handle=tweet.author?.screen_name?.toLowerCase();
+    const post=profilePost(tweet,handle,tweet.id);
+    if(!post){
+      if(handle===author)throw new Error('Post source returned no complete post');
+      continue;
+    }
+    if(Date.parse(post.date)>Date.now()+60000)throw new Error('Invalid profile time');
+    byId.set(post.id,{tweet,post});
+    const reply=tweet.replying_to;
+    if(reply?.status&&reply.screen_name?.toLowerCase()===author&&/^\d{17,20}$/.test(reply.status)&&BigInt(reply.status)<BigInt(post.id))threads.add(reply.status);
+  }
+  const posts=[];
+  for(const {tweet,post} of byId.values()){
+    if(post.author!==author)continue;
+    const context=[];
+    const reply=tweet.replying_to;
+    const parent=byId.get(reply?.status);
+    if(parent&&parent.post.author===reply.screen_name?.toLowerCase()&&BigInt(parent.post.id)<BigInt(post.id)){
+      context.push(contextSource(parent.post,'thread'));
+    }
+    for(const owner of [tweet,...(context.length?[parent.tweet]:[])]){
+      const quote=owner.quote;
+      if(!quote)continue;
+      const source=profilePost(quote,quote.author?.screen_name?.toLowerCase(),quote.id);
+      if(!source||!source.text.trim()||BigInt(source.id)>=BigInt(owner.id)||context.some(p=>p.id===source.id))continue;
+      context.push({...contextSource(source,owner===tweet?'quote':'thread-quote'),via:owner.id});
+    }
+    // 묶음에 함께 온 원글도 수집하되, 오래된 답글 대상을 페이지의 끝으로 쓰지 않는다.
+    if(threads.has(post.id))post.threadParent=true;
+    if(context.length)post.context=context;
+    posts.push(post);
+  }
+  posts.sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1);
+  const cursor=payload.cursor?.bottom;
+  if(cursor!=null&&(typeof cursor!=='string'||cursor.length>2048))throw new Error('Invalid profile cursor');
+  return {posts,nextCursor:cursor?cursorPrefix+cursor:null};
+}
 
 async function readTimelineSource(baseUrl,cursor,author,{allowQuoteOnly=false,ignoreIncompleteBefore}={}) {
-  const url=new URL(`/${author}/with_replies`,baseUrl);
-  if(cursor)url.searchParams.set('cursor',cursor);
+  const profile=baseUrl===profileTimeline,feed=baseUrl===profileFeed;
+  const url=new URL(feed?'/'+author+'/feed.xml':profile?'/2/profile/'+author+'/statuses':'/'+author+'/with_replies',baseUrl);
+  if(profile){
+    url.searchParams.set('count','20');
+    url.searchParams.set('with_replies','true');
+  }
+  if(feed)url.searchParams.set('with_replies','true');
+  if(cursor&&!feed)url.searchParams.set('cursor',profile?cursor.slice(cursorPrefix.length):cursor);
   const response=await fetch(url,{
     redirect:'manual',headers:{'User-Agent':'TiboBot/0.1 (+https://github.com/hyxx-su/Tibo-bot)'},
     signal:AbortSignal.timeout(9000),
   });
   if(!response.ok){
     const error=new Error('Post source unavailable: '+response.status);
-    if(response.status===429)error.rateLimit=response.headers.get('Retry-After')??'';
+    if(response.status===429||response.status===503&&response.headers.has('Retry-After'))error.rateLimit=response.headers.get('Retry-After')??'';
     await response.body?.cancel();throw error;
   }
-  const page=await parseTimelinePage(new Response(await readLimitedText(response,2*1024*1024)),author);
+  const body=await readLimitedText(response,2*1024*1024);
+  const page=feed?feedPage(body,author):profile?profilePage(JSON.parse(body),author):await parseTimelinePage(new Response(body),author);
   const posts=[];
   for(const post of page.posts){
-    // 브리핑에서는 직접 인용만 한 정상 글이 같은 페이지의 다른 기사 수집을 막지 않게 한다.
-    const directQuote=allowQuoteOnly&&post.context?.some(source=>source.relation==='quote'&&source.via===post.id&&source.text.trim());
+    const directQuote=(allowQuoteOnly||profile||feed)&&post.context?.some(source=>source.relation==='quote'&&source.via===post.id&&source.text.trim());
     if(post.date&&(post.text.trim()||post.hasMedia||directQuote)){
       posts.push(post);continue;
     }
     const published=post.date&&Number.isFinite(ignoreIncompleteBefore)?publishedTimestamp(post):null;
-    // 분 단위로 표시된 글의 전체 분이 회차 범위 밖일 때만 빈 항목을 건너뛴다.
     if(published===null||published+60000>ignoreIncompleteBefore)throw new Error('Post source returned no complete post');
   }
   if(!posts.length)throw new Error('Post source returned no complete post');
-  return {posts,nextCursor:page.nextCursor,source:baseUrl};
+  return {posts,nextCursor:page.nextCursor,source:baseUrl,...(feed?{snapshot:true}:{})};
+}
+
+async function readSources(sources,cursor,author,options) {
+  const {db}=options;
+  const now=Date.now();
+  // 이 키는 ISO 회차와 겹치지 않는다. 재시작·다른 계정의 큐도 같은 수집처의 대기 지시를 지킨다.
+  const held=db?(await db.prepare("SELECT author,lease_until FROM news_source_leases WHERE day='timeline' AND lease_until>?").bind(now).all()).results:[];
+  const limits=[];
+  let failure;
+  for(const source of sources){
+    const provider=source===profileFeed?profileTimeline:source;
+    const until=held.find(row=>row.author===provider)?.lease_until;
+    if(until>now){limits.push(Math.ceil((until-now)/1000));continue;}
+    try{
+      // FX와 HTML의 커서는 서로 호환되지 않는다. 경로를 바꾸면 첫 장부터 ID로 병합한다.
+      const compatible=!cursor||cursor.startsWith(cursorPrefix)===(source===profileTimeline);
+      const page=await readTimelineSource(source,compatible?cursor:null,author,options);
+      if(!cursor&&options.highWater&&page.posts.every(post=>BigInt(post.id)<BigInt(options.highWater)))
+        throw new Error('Timeline is behind the last successful page');
+      if(failure||limits.length)console.warn(JSON.stringify({event:'timeline-source-fallback',to:source}));
+      return page;
+    }catch(error){
+      failure=error;
+      if(error.rateLimit===undefined)continue;
+      const delay=parseRetryAfter(error.rateLimit,Date.now(),7*86400)||(source===profileTimeline?5:300);
+      limits.push(delay);
+      if(db)await db.prepare("INSERT INTO news_source_leases VALUES('timeline',?,?) ON CONFLICT(day,author) DO UPDATE SET lease_until=max(lease_until,excluded.lease_until)")
+        .bind(provider,Date.now()+delay*1000).run();
+      held.push({author:provider,lease_until:Date.now()+delay*1000});
+    }
+  }
+  const error=failure??new Error('Post source unavailable: 429');
+  if(limits.length)error.sourceLimits=limits;
+  throw error;
 }
 
 export async function collectTimelinePage(baseUrl=timelineSources[0],cursor=null,author=tibo,options={}) {
   if(!/^[a-z0-9_]{1,15}$/.test(author))throw new Error('Invalid X account');
-  // 구 배포 설정으로 실행 중인 작업도 동일한 신규 경로를 사용한다.
   const configured=baseUrl.replace(/\/$/,'');
   const preferred=['https://x.noodl3.net','https://nitter.tiekoetter.is'].includes(configured)?timelineSources[0]:configured;
-  if(!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
+  if(preferred!==profileTimeline&&!timelineSources.includes(preferred))throw new Error('Unapproved timeline source');
   const sources=[preferred,...timelineSources.filter(source=>source!==preferred)];
-  const limits=[];
-  for(const [index,source] of sources.entries()){
-    try{return await readTimelineSource(source,cursor,author,options);}
-    catch(error){
-      const fallback=sources[index+1];
-      if(error.rateLimit!==undefined)limits.push(error.rateLimit);
-      if(!fallback){
-        if(limits.length)error.sourceLimits=limits;
-        throw error;
-      }
-      console.warn(JSON.stringify({event:'timeline-source-fallback',from:source,to:fallback}));
-    }
-  }
+  if(preferred===profileTimeline&&!cursor)sources.splice(1,0,profileFeed);
+  // 진행 중인 복구는 같은 경로부터 시도한다. 장애 시에만 다른 형식으로 처음부터 다시 읽는다.
+  if(cursor&&!cursor.startsWith(cursorPrefix)&&preferred===profileTimeline)sources.push(sources.shift());
+  return readSources(sources,cursor,author,options);
 }
 
-export async function compareTiboHead(page) {
+export async function compareTiboHead(page,db) {
   if(page.source===independentTimeline)return [];
-  const visible=page.posts.filter(post=>!post.pinned);
+  const visible=page.posts.filter(post=>!post.pinned&&!post.threadParent);
   const oldest=visible.reduce((min,post)=>min===null||BigInt(post.id)<min?BigInt(post.id):min,null);
   const ids=new Set(visible.map(post=>post.id));
-  const alternative=await readTimelineSource(independentTimeline,null,tibo);
-  // 보조 경로의 첫 페이지만 비교한다. 주 경로의 페이지 커서와 기준점은 섞지 않는다.
+  const alternative=await readSources([independentTimeline],null,tibo,{db});
   return alternative.posts.filter(post=>!post.pinned&&BigInt(post.id)>=(oldest??0n)&&!ids.has(post.id));
 }
 
-export async function collectLatestPost(baseUrl) {
-  const {posts:[post]}=await collectTimelinePage(baseUrl);
+export async function collectLatestPost(baseUrl,db) {
+  const {posts:[post]}=await collectTimelinePage(baseUrl,null,tibo,{db});
   return post;
 }
