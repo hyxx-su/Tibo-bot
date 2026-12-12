@@ -929,3 +929,21 @@ test('지연 조회는 요청한 서버에서 1분 이상 늦은 미완료 회�
   await DB.prepare("INSERT INTO briefing_delivery_state VALUES(?,'3','',1,0)").bind(edition).run();
   assert.equal(await briefingDelay(DB,'2',end+61000),null);
 });
+
+test('개별 디버깅 안내·가벼운 사용 권유는 제외하고 구체적인 후속 발표는 유지한다',async t=>{
+  const entries=['@support just the start!','@tool Send me an email with details and can debug!',
+    'Please DM me with details','@friend yo wanna try assistant @tool','@reader well deserved!!!'];
+  const posts=entries.map((text,i)=>({...source,id:String(i),text,context:[{author:'reader',relation:'thread',text:'A major AI release today.'}]}));
+  const model=t.mock.method(globalThis,'fetch',async(url,init)=>{
+    const values=JSON.parse(JSON.parse(init.body).contents[0].parts[0].text);
+    assert.equal(values.length,1);
+    assert.match(values[0].text,/released/);
+    return Response.json({candidates:[{content:{parts:[{text:JSON.stringify({id:'1',title:'API 디버깅 도구 공개',summary:'API 디버깅 도구를 공개했어요.',evidence:'released an API debugger'})}]}}]});
+  });
+  const env={GEMINI_API_KEY:'fixture'};
+  assert.equal(await selectBrief(env,'author',posts),null);
+  assert.equal(model.mock.callCount(),0);
+  const release={...source,text:'Just the start! We released an API debugger.'};
+  assert.equal((await selectBrief(env,'author',[...posts,release])).id,release.id);
+  assert.equal(model.mock.callCount(),1);
+});
