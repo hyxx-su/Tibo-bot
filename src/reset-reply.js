@@ -89,7 +89,7 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
   if(['help','greeting'].includes(question.intent))return '초기화 관련 질문에만 답변할 수 있어. 초기화 일정이나 진행 상태가 궁금하면 물어봐!';
   if(question.intent==='absence')return '공지가 안 보인다고 초기화가 없다는 뜻은 아니야. 아직 확인되지 않은 거야.';
   if(question.intent==='clarify')return '초기화 예정 시간인지, 완료됐는지 조금만 더 알려줘.';
-  if(question.intent==='date_scope')return '주간·요일별 전체 일정은 확인 못 해. 오늘·내일·모레·어제 중 어느 날이 궁금해?';
+  if(question.intent==='date_scope')return '일주일 전체 일정은 확인 못 해. 어제, 오늘, 내일, 모레 중 언제가 궁금해?';
   if(question.intent==='banked')return '초기화권 지급과 즉시 초기화는 달라. 사용 위치나 자동 적용 여부는 해당 공지에서 확인해야 해.';
   if(question.intent==='timezone'){
     if(['PST','PDT'].includes(question.zone)&&Number.isInteger(question.hour)&&question.hour>=0&&question.hour<24){
@@ -144,14 +144,14 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
   if(question.intent==='history'){
     const completed=signals.find(signal=>signal.analysis.status==='completed'&&!['banked','unknown'].includes(signal.analysis.reset_type));
     if(completed?.site)return freshness+`최근 7일 범위에서 찾은 마지막 정기 리셋 실행 기록의 사이트 발표 시각은 ${formatKoreanTime(completed.at)}이야.`;
-    return freshness+(completed?`최근 100개 글·7일 범위에서 찾은 마지막 완료 공지는 ${formatKoreanTime(completed.at)}에 올라왔어.`:'최근 100개 글·7일 범위에서는 완료 공지를 찾지 못했어.');
+    return freshness+(completed?`최근 7일간 올라온 글을 최대 100개까지 확인해 보니 마지막 완료 공지는 ${formatKoreanTime(completed.at)}에 올라왔어.`:'최근 7일간 올라온 글을 최대 100개까지 확인했는데, 초기화 완료 공지를 찾지 못했어.');
   }
   if(['source','coverage','comparison','change'].includes(question.intent)){
     const labels={scheduled:'초기화 예고',completed:'초기화 완료',in_progress:'초기화 반영 중',mentioned:'초기화 관련 언급'};
     if(question.intent==='coverage')return '적용 대상이나 한도 종류는 저장된 분석만으로 확인 못 해.'+(newest?` 해당 공지에서 확인해 줘. ${sourceLink(newest)}`:' 확인할 초기화 공지도 아직 못 찾았어.');
     if(newest?.analysis.reset_type==='banked')Object.assign(labels,{scheduled:'저장형 리셋 지급 예정',completed:'저장형 리셋 지급 완료',in_progress:'저장형 리셋 지급 중',mentioned:'저장형 리셋 관련 언급'});
-    else if(newest?.analysis.reset_type==='unknown'&&newest.analysis.status==='completed')labels.completed='완료 안내 · 리셋 유형 미확인';
-    const lead=question.intent==='comparison'?'이전 답변과의 변경 여부는 단정할 수 없어. ':question.intent==='change'?'취소·연기 여부는 현재 분류만으로 확정할 수 없어. ':'';
+    else if(newest?.analysis.reset_type==='unknown'&&newest.analysis.status==='completed')labels.completed='완료 안내(리셋 유형 미확인)';
+    const lead=question.intent==='comparison'?'이전 답변과의 변경 여부는 단정할 수 없어. ':question.intent==='change'?'초기화가 취소되거나 연기됐는지는 현재 분류만으로 확정할 수 없어. ':'';
     return freshness+lead+(newest?`저장된 최신 ${newest.site?'사이트 실행 기록의 발표 시각은':'관련 글은'} ${formatKoreanTime(newest.at)}이야. 저장된 분류는 ‘${labels[newest.analysis.status]??'확인 불가'}’야. 출처: ${sourceLink(newest)}`:'확인할 초기화 관련 원문은 아직 못 찾았어.');
   }
   // 같은 원문이 서로 다른 회차를 다룬 경우에만, 질문이 가리키는 일정으로 전환한다.
@@ -163,7 +163,7 @@ function resetQuestionStatusReply({state,posts,pending,siteResets=[]},now,questi
     return wantsNext?{...signal.schedule,mixed:true}:signal;
   });
   const first=forQuestion[0];
-  if(question.intent==='deadline')return '“까지·이전”은 완료 기한이라 그보다 일찍 될 수도 있어. 정확한 실행 시각이나 이미 완료됐다는 뜻은 아니야.'+(first?.analysis.status==='scheduled'&&first.analysis.time?.relation==='deadline'?' 최근 예고도 기한으로 해석됐어.':' 지금 글에 그 기한이 있는지는 원문을 확인해야 해.');
+  if(question.intent==='deadline')return '“까지”나 “이전”은 완료 기한을 뜻해. 그보다 일찍 끝날 수도 있어. 정확한 실행 시각이나 이미 완료됐다는 뜻은 아니야.'+(first?.analysis.status==='scheduled'&&first.analysis.time?.relation==='deadline'?' 최근 예고도 기한으로 해석됐어.':' 지금 글에 그 기한이 있는지는 원문을 확인해야 해.');
   const scopeName=({[-1]:'어제',0:'오늘',1:'내일',2:'모레'})[question.dayOffset]??'오늘';
   if(first?.analysis.status==='scheduled'&&!Number.isFinite(first.analysis.time?.timestamp)){
     const target=first.analysis.reset_type==='banked'?'저장형 리셋 지급':'초기화';
