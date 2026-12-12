@@ -17,5 +17,6 @@ export function supportsCompletion(text,evidence) {
   // 의문문 자체가 아닌, 같은 게시글에서 바로 이어진 명시적인 긍정 답변만 인정한다.
   if(/^yes,? (?:it is|it has|we did|they are)[!.]*$/i.test(statement))
     return /\b(?:reset|limits?)\b[^?]*\?\s*$/i.test(text.slice(0,index));
-  return affirmative.test(statement);
+  // reset이라는 단어 없이 사용량이 다시 채워졌다고 직접 밝힌 경우도 있다.
+  return affirmative.test(statement)||/\b(?:usage (?:allowances?|limits?)|codex (?:limits?|credits?)) (?:(?:was|were|have been|has been) )?(?:just )?replenished\b/i.test(statement);
 }
