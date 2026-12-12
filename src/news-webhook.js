@@ -1,4 +1,4 @@
-import {discordApi,validId,hasChannelPermissions} from './discord-api.js';
+import {discordApi,validId,hasChannelPermissions,discordRetryAfter} from './discord-api.js';
 import {readLimitedText} from './input.js';
 
 function assertTestDestination(env,guild,channel) {
@@ -125,8 +125,8 @@ export async function webhookDelivery(env,{guild,channel,key,name,payload,editId
     const error=new Error('Webhook request failed');
     error.status=response.status;
     error.code='webhook_'+response.status;
-    error.retryAfter=Number(response.headers.get('Retry-After'))||undefined;
-    await response.body?.cancel();
+    if(response.status===429)error.retryAfter=await discordRetryAfter(response);
+    else await response.body?.cancel();
     throw error;
   }
   const message=JSON.parse(await readLimitedText(response,65536));

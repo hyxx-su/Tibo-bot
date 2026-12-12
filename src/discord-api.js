@@ -1,3 +1,4 @@
+import {parseRetryAfter} from './gemini-retry.js';
 import {readLimitedText} from './input.js';
 export const validId=value=>typeof value==='string'&&/^\d{1,20}$/.test(value);
 
@@ -20,15 +21,19 @@ export function hasChannelPermissions(guild,roles,member,channel,required) {
   return (permissions&required)===required;
 }
 
+export async function discordRetryAfter(response) {
+  const now=Date.now(),limit=7*86400;
+  const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));
+  // 본문이나 헤더 중 하나가 없거나 값이 서로 달라도 더 긴 유효 대기를 유지한다.
+  return Math.max(parseRetryAfter(data?.retry_after,now,limit),parseRetryAfter(response.headers.get('Retry-After'),now,limit))||60;
+}
+
 export async function discordApi(env,path,options={}) {
   const response=await fetch('https://discord.com/api/v10'+path,{...options,redirect:'manual',headers:{Authorization:'Bot '+env.DISCORD_BOT_TOKEN,'Content-Type':'application/json'},signal:AbortSignal.timeout(15000)});
   if(!response.ok){
     const error=new Error('Discord API failed');error.status=response.status;
     if(response.status===429){
-      const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));
-      const delays=[data?.retry_after,response.headers.get('Retry-After')].map(Number).filter(value=>Number.isFinite(value)&&value>0);
-      // 더 긴 대기 지시를 우선하며 응답 원문이나 토큰은 오류에 담지 않는다.
-      error.retryAfter=delays.length?Math.ceil(Math.max(...delays)):60;
+      error.retryAfter=await discordRetryAfter(response);
     }else if(response.status===404){
       const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));
       if(data.code===10003)error.discordCode=10003;

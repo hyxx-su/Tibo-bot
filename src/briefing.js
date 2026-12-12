@@ -388,6 +388,7 @@ async function sendEdition(env,guild,day,end) {
     .sort((a,b)=>b.time-a.time||a.author.localeCompare(b.author)).slice(0,3);
   const channel=row.channel_id,key='brief:'+day,signature=items.map(item=>item.id).join(',');
   const lease=Date.now()+120000;
+  let resumeAt=0;
   const state=await env.DB.prepare(`INSERT INTO briefing_delivery_state(day,channel_id,lease_until) VALUES(?,?,?)
     ON CONFLICT(day,channel_id) DO UPDATE SET lease_until=excluded.lease_until
     WHERE complete=0 AND lease_until<=? RETURNING channel_id`).bind(day,channel,lease,Date.now()).first();
@@ -410,8 +411,12 @@ async function sendEdition(env,guild,day,end) {
     }
     await env.DB.prepare('UPDATE briefing_delivery_state SET signature=?,complete=1 WHERE day=? AND channel_id=? AND lease_until=?')
       .bind(signature,day,channel,lease).run();
+  }catch(error){
+    // 큐의 대기 시간만 설정하면 Cron이 먼저 같은 웹후크를 호출할 수 있다.
+    if(error.retryAfter>0)resumeAt=Date.now()+error.retryAfter*1000;
+    throw error;
   }finally{
-    await env.DB.prepare('UPDATE briefing_delivery_state SET lease_until=0 WHERE day=? AND channel_id=? AND lease_until=?').bind(day,channel,lease).run();
+    await env.DB.prepare('UPDATE briefing_delivery_state SET lease_until=? WHERE day=? AND channel_id=? AND lease_until=?').bind(resumeAt,day,channel,lease).run();
   }
 }
 

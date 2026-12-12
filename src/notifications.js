@@ -1,3 +1,4 @@
+import {discordRetryAfter} from './discord-api.js';
 import {notificationPayload} from './notification-payload.js';
 import {readLimitedText} from './input.js';
 
@@ -17,7 +18,7 @@ export async function sendNotification(env,postId,content,kind,messageId=null,ch
   // 복구 PATCH 대상이 삭제됐으면 실패로 남긴다. 새 POST로 과거 알림을 되살리지 않는다.
   if(!response.ok){
     const error=new Error('Notification failed');error.code='discord_'+response.status;error.permanent=[400,401,403,404].includes(response.status);
-    if(response.status===429){const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));error.retryAfter=Math.min(86400,Math.ceil(Number(data.retry_after)||60));}
+    if(response.status===429)error.retryAfter=await discordRetryAfter(response);
     else if(response.status===404){
       const data=await readLimitedText(response,16384).then(JSON.parse).catch(()=>({}));
       if(data.code===10003)error.discordCode=10003;
