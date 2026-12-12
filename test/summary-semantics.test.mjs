@@ -281,3 +281,15 @@ test('기호만 쓴 답글은 상대와 원래 기호를 그대로 전달하고 
     assert.equal(literalReplyAnalysis({...entry,context:[{...entry.context[0],text:'Reset today?'}]}),null);
   }
 });
+
+test('답글 대상의 인용글에만 사용량이 등장해도 기호를 감정이나 공지로 확장하지 않는다',async()=>{
+  const {literalReplyAnalysis}=await import('../src/reset-analysis.js');
+  const parent={id:'2',relation:'thread',author:'reader',text:'I built this with a new model.'};
+  const quote={id:'1',author:'example',relation:'thread-quote',via:'2',text:'It offers three times more usage.'};
+  const reply={id:'3',text:'@reader !!',context:[parent,quote]};
+  const result=literalReplyAnalysis(reply);
+  assert.equal(result.metrics.calls,0);
+  assert.equal(result.status,'unrelated');
+  assert.equal(result.bullets[0],'@reader의 글에 “!!”라고 답했어요.');
+  assert.equal(literalReplyAnalysis({...reply,context:[{...parent,text:'Have usage limits reset?'},quote]}),null);
+});
