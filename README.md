@@ -287,7 +287,9 @@ npm test
 
 ## 온라인 표시 설정
 
-배포 설정의 `durable_objects`와 SQLite 마이그레이션 이력을 유지하고 `GATEWAY_ENABLED`를 `"true"`로 설정합니다. 기존 `DISCORD_BOT_TOKEN`을 사용합니다. 기본 모드는 입장·퇴장 감지를 위한 비특권 `GUILDS` intent만 사용합니다. 일반 채팅 질문을 사용하려면 Discord Developer Portal의 Bot 설정에서 **Message Content Intent**를 허용하고 `RESET_CHAT_ENABLED="true"`로 배포합니다. 이때 `GUILD_MESSAGES`·`MESSAGE_CONTENT`도 요청합니다. 권한 설정을 바꾼 뒤에는 새 Gateway 연결에 반영되어야 합니다. 배포 후 다음 Cron 실행에서 연결을 시작합니다. 공개 `/health`는 최소 서비스 상태만 반환하며 내부 객체를 호출하지 않습니다. 실제 온라인 연결 상태는 Discord의 비공개 `/상태`로 확인합니다.
+배포 설정의 `durable_objects`와 SQLite 마이그레이션 이력을 유지하고 `GATEWAY_ENABLED`를 `"true"`로 설정합니다. 기존 `DISCORD_BOT_TOKEN`을 사용합니다. 기본 모드는 입장·퇴장 감지를 위한 비특권 `GUILDS` intent만 사용합니다. 일반 채팅 질문을 사용하려면 Discord Developer Portal의 Bot 설정에서 **Message Content Intent**를 허용하고 `RESET_CHAT_ENABLED="true"`로 배포합니다. 이때 `GUILD_MESSAGES`·`MESSAGE_CONTENT`도 요청합니다. 권한 설정을 바꾼 뒤에는 새 Gateway 연결에 반영되어야 합니다. 새 연결이 필요하면 다음 Cron에서 연결을 시도합니다. 공개 `/health`는 최소 서비스 상태만 반환하며 내부 객체를 호출하지 않습니다. 실제 온라인 연결 상태는 Discord의 비공개 `/상태`로 확인합니다.
+
+채팅 문구를 바꾼 뒤에는 테스트 서버에서 **새 질문에 대한 자동 답글**을 확인합니다. [Cloudflare의 기본 코드 업데이트 정책](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)에서는 Worker 트래픽이 전환된 뒤에도 활성 Durable Object가 최대 300초 동안 이전 코드를 실행할 수 있습니다. 채팅에서 이전 문구가 나오면 배포 시각과 연결 갱신 여부를 확인한 뒤 다시 질문합니다. 이미 보낸 답글의 편집 결과나 `/health` 응답만으로 새 코드 적용을 판정할 수 없습니다.
 
 연결 객체 이름은 고정되어 한 개만 사용합니다. Heartbeat ACK 누락, 연결 종료, Discord의 재접속 요청을 처리합니다. 살아 있는 세션은 재개하고, 새 인증은 재시작을 포함해 최소 2분 간격으로 제한합니다. 토큰의 SHA-256 해시로 교체를 구분하여 새 토큰에는 이전 인증 오류의 한 시간 대기를 적용하지 않습니다. 동일 토큰으로 재배포할 때는 대기가 유지됩니다. Gateway 저장소에는 토큰 원문을 저장하지 않습니다. 복구 대기는 최대 15분이며 치명적인 인증·설정 오류는 한 시간 동안 재시도를 제한합니다. `GATEWAY_ENABLED="false"`로 재배포하면 다음 Cron에서 연결을 종료합니다. 배포 설정에서 Durable Object 마이그레이션 이력을 임의로 삭제하지 마세요.
 
